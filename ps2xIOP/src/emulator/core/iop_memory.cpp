@@ -250,6 +250,12 @@ namespace ps2x::iop::detail
         const uint32_t phys = physicalAddress(address);
         if (phys > RamSize || size > RamSize - phys)
             return false;
+        // LOCAL PATCH: IOP DMA and SIF transfers reach all of IOP RAM on hardware. .hack's sound driver keeps buffers that
+        // no allocation covers (static areas set up by its own code), and refusing them made reads and transfers fail
+        // forever. PS2X_IOP_STRICT_OWNED=1 restores the ownership check for debugging.
+        static const bool s_strict = []() { const char *e = std::getenv("PS2X_IOP_STRICT_OWNED"); return e && e[0] == '1'; }();
+        if (!s_strict)
+            return true;
         return std::all_of(m_owned.begin() + phys, m_owned.begin() + phys + size,
                            [](uint8_t value)
                            { return value != 0u; });
