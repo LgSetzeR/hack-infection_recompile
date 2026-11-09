@@ -1290,7 +1290,13 @@ void EeScheduler::transferIfRequested(bool interruptSafe)
 int EeScheduler::createSemaphore(int initCount, int maxCount, uint32_t attr, uint32_t option)
 {
     assertExecutor();
-    if (maxCount <= 0 || initCount < 0 || initCount > maxCount)
+    // LOCAL PATCH: the EE kernel accepts max_count 0 (.hack's PCM player creates its semaphore with an otherwise
+    // uninitialised parameter block where only init_count is set); treat it as unlimited instead of failing.
+    if (maxCount <= 0)
+    {
+        maxCount = 0x7FFFFFFF;
+    }
+    if (initCount < 0 || initCount > maxCount)
     {
         return KE_ERROR;
     }
@@ -1632,7 +1638,11 @@ uint32_t EeScheduler::invocationStackTop()
         throw std::logic_error("EE invocation stack requested without a current guest context");
     }
     const size_t depth = owner ? owner->invocations.size() : 0u;
-    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(owner->id)) << 32u) |
+    // LOCAL PATCH: interrupt handlers and callbacks run to completion, so threads can share the stack for a given
+    // nesting depth. Keying by thread too leaked 16 KB per thread ever created; .hack creates new movie threads for
+    // every video and exhausted the 384 KB area after a few minutes. PS2X_EE_INVOCATION_STACK_PER_THREAD=1 restores it.
+    static const bool s_perThread = std::getenv("PS2X_EE_INVOCATION_STACK_PER_THREAD") != nullptr;
+    const uint64_t key = (s_perThread ? (static_cast<uint64_t>(static_cast<uint32_t>(owner->id)) << 32u) : 0u) |
                          static_cast<uint32_t>(depth);
     const auto existing = m_invocationStackTops.find(key);
     if (existing != m_invocationStackTops.end())

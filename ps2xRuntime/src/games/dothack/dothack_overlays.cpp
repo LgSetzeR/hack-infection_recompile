@@ -123,13 +123,43 @@ namespace
     // Go to the scheduler directly, which can suspend the interrupted thread.
     constexpr uint32_t kISuspendThread = 0x0011A9A8u;
 
+    // The handler runs on the interrupted thread, so suspending that thread at once would park the handler itself.
+    // Like the kernel, defer it until the thread runs again on its own: it is applied at the thread's next
+    // RotateThreadReadyQueue (both movie threads call it in their loops).
+    int g_pendingSelfSuspend = 0;
+    constexpr uint32_t kRotateThreadReadyQueue = 0x00119750u;
+    PS2Runtime::RecompiledFunction g_originalRotate = nullptr;
+
     void hookISuspendThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         (void)rdram;
+        EeScheduler &ee = runtime->eeScheduler();
         const int id = static_cast<int>(GPR_U32(ctx, 4));
-        const int result = runtime->eeScheduler().suspendThread(id, true);
+        if (id != 0 && id == ee.currentThreadId())
+        {
+            g_pendingSelfSuspend = id;
+            SET_GPR_U32(ctx, 2, static_cast<uint32_t>(id));
+            ctx->pc = GPR_U32(ctx, 31);
+            return;
+        }
+        const int result = ee.suspendThread(id, true);
         SET_GPR_U32(ctx, 2, static_cast<uint32_t>(result == 0 ? id : result));
         ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    void hookRotate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &ee = runtime->eeScheduler();
+        if (g_pendingSelfSuspend != 0 && g_pendingSelfSuspend == ee.currentThreadId())
+        {
+            g_pendingSelfSuspend = 0;
+            SET_GPR_U32(ctx, 2, 0u);
+            ctx->pc = GPR_U32(ctx, 31);
+            ee.suspendThread(0, false);
+            ee.transferIfRequested(false);
+            return;
+        }
+        g_originalRotate(rdram, ctx, runtime);
     }
 
     // PS2X_DOTHACK_TRACE=1: log thread suspend/resume calls with their caller.
@@ -146,9 +176,39 @@ namespace
                          static_cast<int>(t->status), t->suspendCount, runtime->eeScheduler().currentThreadId());
     }
 
+    PS2Runtime::RecompiledFunction g_origWaitSema = nullptr;
+    void traceWaitSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static unsigned s_count = 0;
+        const uint32_t id = GPR_U32(ctx, 4), ra = GPR_U32(ctx, 31);
+        g_origWaitSema(rdram, ctx, runtime);
+        if (ra == 0x1096c4u && (++s_count % 5000u) == 1u)
+            std::fprintf(stderr, "[dothack] WaitSema(%u) from 0x%x -> %d (x%u)\n", id, ra, static_cast<int>(GPR_U32(ctx, 2)), s_count);
+    }
+
+    PS2Runtime::RecompiledFunction g_origCreateSema = nullptr;
+    void traceCreateSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t p = GPR_U32(ctx, 4) & 0x01FFFFFFu, ra = GPR_U32(ctx, 31);
+        int32_t f[6] = {};
+        std::memcpy(f, rdram + p, sizeof(f));
+        g_origCreateSema(rdram, ctx, runtime);
+        if (static_cast<int>(GPR_U32(ctx, 2)) < 0)
+            std::fprintf(stderr, "[dothack] CreateSema FAILED ra=0x%x words=%d %d %d %d %d %d\n", ra, f[0], f[1], f[2], f[3], f[4], f[5]);
+    }
+
     void applyDothackInfection(PS2Runtime &runtime)
     {
+        if (std::getenv("PS2X_DOTHACK_TRACE"))
+        {
+            g_origCreateSema = runtime.lookupFunction(0x001198A0u);
+            runtime.replaceFunction(0x001198A0u, &traceCreateSema);
+            g_origWaitSema = runtime.lookupFunction(0x001198E0u);
+            runtime.replaceFunction(0x001198E0u, &traceWaitSema);
+        }
         runtime.replaceFunction(kISuspendThread, &hookISuspendThread);
+        g_originalRotate = runtime.lookupFunction(kRotateThreadReadyQueue);
+        runtime.replaceFunction(kRotateThreadReadyQueue, &hookRotate);
         if (std::getenv("PS2X_DOTHACK_TRACE"))
         {
             g_origSuspend = runtime.lookupFunction(0x00119810u);

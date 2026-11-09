@@ -456,10 +456,12 @@ namespace ps2recomp
         case OPCODE_COP2:
             if (m_branchInst.rs == COP2_BC)
             {
+                // LOCAL PATCH: COP2's condition line is "VU0 is running a micro program" (VPU-STAT), not a bit of
+                // the VU0 status flags. VCALLMS runs the program to the end before returning, so VU0 is never busy
+                // here: BC2F is always taken, BC2T never. .hack waits with "nop...; bc2t" and spun forever when
+                // the status flags happened to have bit 0 set.
                 const uint8_t bcCond = static_cast<uint8_t>(m_branchInst.rt);
-                return (bcCond == COP2_BC_BCF || bcCond == COP2_BC_BCFL)
-                           ? "!(ctx->vu0_status & 0x1)"
-                           : "(ctx->vu0_status & 0x1)";
+                return (bcCond == COP2_BC_BCF || bcCond == COP2_BC_BCFL) ? "true" : "false";
             }
             break;
         default:
