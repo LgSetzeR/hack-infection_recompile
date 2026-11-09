@@ -7,8 +7,15 @@ TheRealAfsan (devilkings-fork, GPL-3.0), que por sua vez deriva de ran-j/PS2Reco
 > próprio disco/ISO.
 
 ## Estado
-- Boot, carregamento de som pelo IOP real, overlays MWo3 (GCMN/DEMO/DESKTOP/TOPPAGE) e o primeiro logo em vídeo (PSS).
-- Em andamento: sequência de logos → abertura → menu; controle; build para Windows.
+- Boot, som pelo IOP real, overlays MWo3 (GCMN/DEMO/DESKTOP/TOPPAGE), logos e abertura em vídeo (PSS).
+- Menu de título desenhado e controlável (New Game / Data Load / Option); New Game entra no jogo e desenha a cena 3D.
+- Em andamento: jogabilidade além da abertura, desempenho.
+
+## Windows
+`tools/dothack/windows/` tem os scripts usados no PC: `1_INSTALAR_E_COMPILAR.bat` (instala Git/CMake/Ninja/VS Build
+Tools/LLVM e baixa o SDK do WebView2 na primeira vez, depois compila `ps2EntryRunner`) e `2_RODAR_DOTHACK.bat`.
+Estrutura esperada: `port\src` (este repositório + código gerado), `port\third_party\pcsx2` (fonte do PCSX2 v2.8.0:
+`pcsx2`, `common`), `port\iso` (arquivos do disco).
 
 ## Como gerar o código
 1. Extraia `SLUS_202.67` e `DATA/*.PRG` do seu disco.
