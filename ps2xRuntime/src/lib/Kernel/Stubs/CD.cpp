@@ -858,7 +858,10 @@ namespace ps2_stubs
                 state.sectorsRead += sectors;
 
                 const bool hitStreamEnd = g_cdStreamingEndLbn != 0xFFFFFFFFu && g_cdStreamingLbn >= g_cdStreamingEndLbn;
-                notifyMpegCdStreamDataProduced(static_cast<uint32_t>(readBytes), hitStreamEnd);
+                // LOCAL PATCH: the stream may run kCdStreamTailPad sectors past the file, but the movie ends with the file.
+                const bool hitFileEnd = g_cdStreamingEndLbn != 0xFFFFFFFFu &&
+                                        g_cdStreamingLbn >= g_cdStreamingEndLbn - kCdStreamTailPad;
+                notifyMpegCdStreamDataProduced(static_cast<uint32_t>(readBytes), hitStreamEnd || hitFileEnd);
 
                 if (g_cdStReadTraceCount < 32u)
                 {

@@ -19,6 +19,9 @@ namespace
     std::unordered_map<std::string, std::filesystem::path> g_cdLoosePathIndex;
     std::filesystem::path g_cdLeafIndexRoot;
     bool g_cdLeafIndexBuilt = false;
+    // LOCAL PATCH: streams may read a little past the end of a file, as on a disc (.hack's movie reader asks for whole
+    // 16-sector banks and retried the last partial bank forever when the stream stopped at the file's end).
+    constexpr uint32_t kCdStreamTailPad = 64u;
     uint32_t g_nextPseudoLbn = kCdPseudoLbnStart;
     std::filesystem::path g_cdImageSizePath;
     uint64_t g_cdImageSizeBytes = 0;
@@ -392,7 +395,7 @@ namespace
         entry.baseLbn = g_nextPseudoLbn;
         entry.sectors = sectorsForBytes(sizeBytes);
 
-        g_nextPseudoLbn += entry.sectors + 1;
+        g_nextPseudoLbn += entry.sectors + 1 + kCdStreamTailPad;
         g_cdFilesByKey.emplace(key, entry);
         entryOut = entry;
         g_lastCdError = 0;
@@ -436,7 +439,8 @@ namespace
     {
         for (const auto &[key, entry] : g_cdFilesByKey)
         {
-            const uint32_t endLbn = entry.baseLbn + entry.sectors;
+            // LOCAL PATCH: sectors just past a file read as zeros (a disc keeps going into the next file).
+            const uint32_t endLbn = entry.baseLbn + entry.sectors + kCdStreamTailPad;
             if (lbn < entry.baseLbn || lbn >= endLbn)
             {
                 continue;
@@ -512,7 +516,7 @@ namespace
         CdFileEntry entry{};
         if (findRegisteredCdFileForLbn(lbn, entry))
         {
-            return entry.baseLbn + entry.sectors;
+            return entry.baseLbn + entry.sectors + kCdStreamTailPad;
         }
         return 0xFFFFFFFFu;
     }

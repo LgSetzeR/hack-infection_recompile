@@ -28,6 +28,7 @@ extern std::atomic<long long> g_ps2CaptureTraceTick; // gs_frontend.cpp (F9 capt
 #include <sstream>
 #include <thread>
 #include <tuple>
+bool g_ps2EeNoTimeSlice = false; // LOCAL PATCH, see checkpointDue
 namespace
 {
     struct BlockAgg
@@ -549,7 +550,12 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     }
 
     const GuestThread *running = currentThread();
-    if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
+    // LOCAL PATCH: the EE kernel never time-slices threads of equal priority (they run until they block or call
+    // RotateThreadReadyQueue). With g_ps2EeNoTimeSlice only a strictly higher priority thread may take over here;
+    // .hack's allocator is not reentrant and two same-priority threads sliced in the middle of it corrupted the heap.
+    if (running != nullptr &&
+        (g_ps2EeNoTimeSlice ? (running->currentPriority > 0 && hasReadyAtOrAbovePriority(running->currentPriority - 1))
+                            : hasReadyAtOrAbovePriority(running->currentPriority)))
     {
         m_rescheduleRequested = true;
         m_timeSliceExpired = true;
@@ -1006,6 +1012,8 @@ int EeScheduler::terminateThread(int id, uint32_t &ownedStack, bool interruptSaf
     return KE_OK;
 }
 
+bool g_ps2EeSuspendNoNest = false;
+
 int EeScheduler::suspendThread(int id, bool interruptSafe)
 {
     assertExecutor();
@@ -1023,6 +1031,14 @@ int EeScheduler::suspendThread(int id, bool interruptSafe)
         return KE_DORMANT;
     }
 
+    // LOCAL PATCH: g_ps2EeSuspendNoNest (set by game overrides) makes a second suspend of an already suspended thread
+    // a no-op, so one ResumeThread always resumes it. .hack's movie player suspends its reader and decoder from the
+    // VBlank handler once per shown picture and resumes them once per frame; with nesting they stayed suspended.
+    if (g_ps2EeSuspendNoNest &&
+        (target->status == EeThreadStatus::Suspended || target->status == EeThreadStatus::WaitingSuspended))
+    {
+        return KE_OK;
+    }
     ++target->suspendCount;
     switch (target->status)
     {

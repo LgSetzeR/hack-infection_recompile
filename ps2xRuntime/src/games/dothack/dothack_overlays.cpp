@@ -12,9 +12,12 @@
 #include <ps2_recompiled_functions.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 extern uint32_t g_ps2GuestHeapEndOverride;
+extern bool g_ps2EeSuspendNoNest;
+extern bool g_ps2EeNoTimeSlice;
 
 void ps2xRegisterOverlay_gcmn(PS2Runtime &runtime);
 void ps2xRegisterOverlay_demo(PS2Runtime &runtime);
@@ -114,8 +117,47 @@ namespace
         g_originalWakeupThread(rdram, ctx, runtime);
     }
 
+    // libkernel's iSuspendThread handles "suspend the thread this interrupt stopped" by editing the kernel's own thread
+    // tables, which the runtime does not emulate, so it returned -1 and the thread kept running. .hack's movie player
+    // suspends its spinning reader thread that way from the VBlank handler; without it nothing else ever ran again.
+    // Go to the scheduler directly, which can suspend the interrupted thread.
+    constexpr uint32_t kISuspendThread = 0x0011A9A8u;
+
+    void hookISuspendThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)rdram;
+        const int id = static_cast<int>(GPR_U32(ctx, 4));
+        const int result = runtime->eeScheduler().suspendThread(id, true);
+        SET_GPR_U32(ctx, 2, static_cast<uint32_t>(result == 0 ? id : result));
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    // PS2X_DOTHACK_TRACE=1: log thread suspend/resume calls with their caller.
+    PS2Runtime::RecompiledFunction g_origSuspend = nullptr, g_origISuspend = nullptr, g_origResume = nullptr;
+    template <PS2Runtime::RecompiledFunction *Orig, int Kind>
+    void traceThreadCall(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const char *names[] = {"SuspendThread", "iSuspendThread", "ResumeThread"};
+        std::fprintf(stderr, "[dothack] %s(%d) from thread %d ra=0x%x\n", names[Kind], static_cast<int>(GPR_U32(ctx, 4)),
+                     runtime->eeScheduler().currentThreadId(), GPR_U32(ctx, 31));
+        (*Orig)(rdram, ctx, runtime);
+        if (const GuestThread *t = runtime->eeScheduler().thread(static_cast<int>(GPR_U32(ctx, 4))))
+            std::fprintf(stderr, "[dothack]   -> v0=%d status=%d suspendCount=%u current=%d\n", static_cast<int>(GPR_U32(ctx, 2)),
+                         static_cast<int>(t->status), t->suspendCount, runtime->eeScheduler().currentThreadId());
+    }
+
     void applyDothackInfection(PS2Runtime &runtime)
     {
+        runtime.replaceFunction(kISuspendThread, &hookISuspendThread);
+        if (std::getenv("PS2X_DOTHACK_TRACE"))
+        {
+            g_origSuspend = runtime.lookupFunction(0x00119810u);
+            g_origISuspend = runtime.lookupFunction(0x0011A9A8u);
+            g_origResume = runtime.lookupFunction(0x00119830u);
+            runtime.replaceFunction(0x00119810u, &traceThreadCall<&g_origSuspend, 0>);
+            runtime.replaceFunction(0x0011A9A8u, &traceThreadCall<&g_origISuspend, 1>);
+            runtime.replaceFunction(0x00119830u, &traceThreadCall<&g_origResume, 2>);
+        }
         g_originalWakeupThread = runtime.lookupFunction(kWakeupThread);
         runtime.replaceFunction(kWakeupThread, &hookWakeupThread);
         runtime.replaceFunction(kMwBload, &hookMwBload);
@@ -123,6 +165,8 @@ namespace
         // ccHeap::InitFirst mallocs one ~25 MB pool from the end of the program; the runtime heap must reach the
         // bottom of the main thread's stack (32 KB at the top of RAM) like the kernel's.
         g_ps2GuestHeapEndOverride = 0x01FF8000u;
+        g_ps2EeSuspendNoNest = true;
+        g_ps2EeNoTimeSlice = true;
     }
 }
 
