@@ -32,6 +32,94 @@ namespace
 
     int g_current = 0;
 
+    // PS2X_DOTHACK_AUTONEWGAME=<n> (test aid): after the title menu (ccOpening_Control::Main, DEMO.PRG) has run n
+    // frames, make it report "New Game" (2) so automated runs can reach the game without a working menu.
+    constexpr uint32_t kOpeningMain = 0x004043B0u;
+    PS2Runtime::RecompiledFunction g_origOpeningMain = nullptr;
+    void hookOpeningMain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const long s_after = []() { const char *e = std::getenv("PS2X_DOTHACK_AUTONEWGAME"); return e ? std::atol(e) : -1; }();
+        static long s_calls = 0;
+        const uint32_t ra = GPR_U32(ctx, 31);
+        g_origOpeningMain(rdram, ctx, runtime);
+        if (s_after >= 0 && ctx->pc == ra && ++s_calls > s_after && GPR_U32(ctx, 2) == 0u)
+        {
+            std::fprintf(stderr, "[dothack] title menu: forcing New Game\n");
+            SET_GPR_U32(ctx, 2, 2u);
+            s_calls = -1000000;
+        }
+    }
+
+    // PS2X_DOTHACK_CALLTRACE=hex,hex,... (debug): count calls to overlay functions, printed every 120 calls of the first.
+    struct CallCount { uint32_t addr = 0; PS2Runtime::RecompiledFunction orig = nullptr; unsigned count = 0; };
+    CallCount g_callCounts[12];
+    template <int I>
+    void countCall(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ++g_callCounts[I].count;
+        if (I == 0 && (g_callCounts[0].count % 120u) == 0u)
+        {
+            std::fprintf(stderr, "[dothack] calls t=%llu:", static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()));
+            for (const CallCount &c : g_callCounts)
+                if (c.addr)
+                    std::fprintf(stderr, " %x=%u", c.addr, c.count);
+            std::fprintf(stderr, "\n");
+        }
+        g_callCounts[I].orig(rdram, ctx, runtime);
+    }
+    template <int I>
+    void installCount(PS2Runtime &runtime, uint32_t addr)
+    {
+        g_callCounts[I].addr = addr;
+        g_callCounts[I].orig = runtime.lookupFunction(addr);
+        runtime.replaceFunction(addr, &countCall<I>);
+    }
+
+    PS2Runtime::RecompiledFunction g_origSetAnmByName = nullptr;
+    void traceSetAnmByName(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t self = GPR_U32(ctx, 4), stream = GPR_U32(ctx, 5), name = GPR_U32(ctx, 6), ra = GPR_U32(ctx, 31);
+        char text[40] = {};
+        for (int i = 0; i < 39 && name; ++i)
+            if (!(text[i] = static_cast<char>(rdram[(name + i) & 0x01FFFFFFu])))
+                break;
+        g_origSetAnmByName(rdram, ctx, runtime);
+        uint32_t data = 0;
+        std::memcpy(&data, rdram + ((self + 0xFCu) & 0x01FFFFFFu), 4);
+        std::fprintf(stderr, "[dothack] ccAnm::SetAnm(stream=%x, \"%s\") from %x -> v0=%x data=%x\n", stream, text, ra,
+                     GPR_U32(ctx, 2), data);
+    }
+
+    void installDemoHooks(PS2Runtime &runtime)
+    {
+        if (std::getenv("PS2X_DOTHACK_ANMTRACE"))
+        {
+            g_origSetAnmByName = runtime.lookupFunction(0x00151C60u);
+            runtime.replaceFunction(0x00151C60u, &traceSetAnmByName);
+        }
+        if (const char *spec = std::getenv("PS2X_DOTHACK_CALLTRACE"))
+        {
+            uint32_t addrs[12] = {};
+            int n = 0;
+            for (const char *p = spec; *p && n < 12;)
+            {
+                char *end = nullptr;
+                addrs[n++] = static_cast<uint32_t>(std::strtoul(p, &end, 16));
+                p = (end && *end == ',') ? end + 1 : (end ? end : p + 1);
+                if (!end || !*end) break;
+            }
+            void (*inst[12])(PS2Runtime &, uint32_t) = {installCount<0>, installCount<1>, installCount<2>, installCount<3>,
+                                                        installCount<4>, installCount<5>, installCount<6>, installCount<7>,
+                                                        installCount<8>, installCount<9>, installCount<10>, installCount<11>};
+            for (int i = 0; i < n; ++i)
+                inst[i](runtime, addrs[i]);
+        }
+        if (!std::getenv("PS2X_DOTHACK_AUTONEWGAME"))
+            return;
+        g_origOpeningMain = runtime.lookupFunction(kOpeningMain);
+        runtime.replaceFunction(kOpeningMain, &hookOpeningMain);
+    }
+
     void selectOverlay(PS2Runtime &runtime, int kind, const char *name)
     {
         if (kind == g_current)
@@ -40,7 +128,10 @@ namespace
         switch (kind)
         {
         case 1: ps2xRegisterOverlay_gcmn(runtime); break;
-        case 2: ps2xRegisterOverlay_demo(runtime); break;
+        case 2:
+            ps2xRegisterOverlay_demo(runtime);
+            installDemoHooks(runtime);
+            break;
         case 3: ps2xRegisterOverlay_desktop(runtime); break;
         case 4: ps2xRegisterOverlay_toppage(runtime); break;
         default:
@@ -197,8 +288,65 @@ namespace
             std::fprintf(stderr, "[dothack] CreateSema FAILED ra=0x%x words=%d %d %d %d %d %d\n", ra, f[0], f[1], f[2], f[3], f[4], f[5]);
     }
 
+    struct RetTrace { uint32_t addr; const char *name; PS2Runtime::RecompiledFunction orig; };
+    RetTrace g_retTraces[] = {
+        {0x001576B0u, "huft_build", nullptr}, {0x00157D50u, "inflate_codes", nullptr}, {0x00158920u, "inflate_dynamic", nullptr},
+        {0x001586C0u, "inflate_fixed", nullptr}, {0x00158420u, "inflate_stored", nullptr}, {0x00159350u, "inflate_block", nullptr},
+    };
+    template <int I>
+    void retTrace(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static unsigned s_n = 0;
+        const uint32_t a1 = GPR_U32(ctx, 5), a2 = GPR_U32(ctx, 6), a3 = GPR_U32(ctx, 7);
+        g_retTraces[I].orig(rdram, ctx, runtime);
+        if (s_n++ < 40)
+            std::fprintf(stderr, "[dothack]   %s(a1=%x a2=%x a3=%x) -> %d\n", g_retTraces[I].name, a1, a2, a3,
+                         static_cast<int>(GPR_U32(ctx, 2)));
+    }
+
+    PS2Runtime::RecompiledFunction g_origInflate = nullptr;
+    void traceInflate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static unsigned s_calls = 0, s_bad = 0;
+        {
+            const uint32_t obj = GPR_U32(ctx, 4);
+            uint32_t buf = 0, idx = 0, lim = 0;
+            std::memcpy(&buf, rdram + ((obj + 0x38u) & 0x01FFFFFFu), 4);
+            std::memcpy(&idx, rdram + ((obj + 0x34u) & 0x01FFFFFFu), 4);
+            std::memcpy(&lim, rdram + ((obj + 0x3Cu) & 0x01FFFFFFu), 4);
+            if (s_calls < 6)
+            {
+                std::fprintf(stderr, "[dothack] inflate obj=%x buf=%x idx=%u lim=%u bytes:", obj, buf, idx, lim);
+                for (uint32_t i = 0; i < 24 && buf; ++i)
+                    std::fprintf(stderr, " %02x", rdram[(buf + idx + i) & 0x01FFFFFFu]);
+                std::fprintf(stderr, " | from buf start:");
+                for (uint32_t i = 0; i < 24 && buf; ++i)
+                    std::fprintf(stderr, " %02x", rdram[(buf + i) & 0x01FFFFFFu]);
+                std::fprintf(stderr, "\n");
+            }
+        }
+        g_origInflate(rdram, ctx, runtime);
+        ++s_calls;
+        const int r = static_cast<int>(GPR_U32(ctx, 2));
+        if (r != 0 && s_bad++ < 20)
+            std::fprintf(stderr, "[dothack] inflate -> %d (call %u)\n", r, s_calls);
+        if ((s_calls % 50u) == 0u)
+            std::fprintf(stderr, "[dothack] inflate calls=%u bad=%u\n", s_calls, s_bad);
+    }
+
     void applyDothackInfection(PS2Runtime &runtime)
     {
+        if (std::getenv("PS2X_DOTHACK_TRACE"))
+        {
+            g_retTraces[0].orig = runtime.lookupFunction(g_retTraces[0].addr); runtime.replaceFunction(g_retTraces[0].addr, &retTrace<0>);
+            g_retTraces[1].orig = runtime.lookupFunction(g_retTraces[1].addr); runtime.replaceFunction(g_retTraces[1].addr, &retTrace<1>);
+            g_retTraces[2].orig = runtime.lookupFunction(g_retTraces[2].addr); runtime.replaceFunction(g_retTraces[2].addr, &retTrace<2>);
+            g_retTraces[3].orig = runtime.lookupFunction(g_retTraces[3].addr); runtime.replaceFunction(g_retTraces[3].addr, &retTrace<3>);
+            g_retTraces[4].orig = runtime.lookupFunction(g_retTraces[4].addr); runtime.replaceFunction(g_retTraces[4].addr, &retTrace<4>);
+            g_retTraces[5].orig = runtime.lookupFunction(g_retTraces[5].addr); runtime.replaceFunction(g_retTraces[5].addr, &retTrace<5>);
+            g_origInflate = runtime.lookupFunction(0x00159530u);
+            runtime.replaceFunction(0x00159530u, &traceInflate);
+        }
         if (std::getenv("PS2X_DOTHACK_TRACE"))
         {
             g_origCreateSema = runtime.lookupFunction(0x001198A0u);

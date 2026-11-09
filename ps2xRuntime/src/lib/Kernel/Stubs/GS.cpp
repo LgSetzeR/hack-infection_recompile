@@ -1,3 +1,6 @@
+#include <cstdlib>
+#include <vector>
+#include <cstdio>
 #include <chrono>
 #include <array>
 #include <algorithm>
@@ -620,18 +623,30 @@ namespace ps2_stubs
         const uint32_t imageQwc = (totalImageBytes + 15u) / 16u;
         const uint32_t totalQwc = headerQwc + imageQwc;
 
-        uint32_t pktAddr = runtime->guestMalloc(totalQwc * 16u, 16u);
-        if (pktAddr == 0)
+        // LOCAL PATCH: build the GIF packet on the host and hand it to PATH3 directly. Going through guestMalloc failed
+        // for games whose own allocator owns nearly all of RAM (.hack: every 256 KB texture upload of the title menu
+        // was dropped), and the guest copy was only a staging buffer anyway.
+        if (const char *dumpDir = std::getenv("PS2X_LOADIMAGE_DUMP")) // LOCAL DEBUG: save each uploaded image's bytes
         {
-            setReturnS32(ctx, -1);
-            return;
+            static unsigned s_n = 0;
+            if (s_n < 64)
+            {
+                char path[512];
+                std::snprintf(path, sizeof(path), "%s/img%03u_%ux%u_psm%u_dbp%u_src%x.bin", dumpDir, s_n++, img.width, img.height,
+                              img.psm, img.vram_addr, srcAddr);
+                if (FILE *f = std::fopen(path, "wb"))
+                {
+                    if (const uint8_t *p = getConstMemPtr(rdram, srcAddr))
+                        std::fwrite(p, 1, totalImageBytes, f);
+                    std::fclose(f);
+                }
+            }
         }
-
-        uint8_t *pkt = getMemPtr(rdram, pktAddr);
+        std::vector<uint8_t> hostPacket(static_cast<size_t>(totalQwc) * 16u, 0u);
+        uint8_t *pkt = hostPacket.data();
         const uint8_t *src = getConstMemPtr(rdram, srcAddr);
-        if (!pkt || !src)
+        if (!src)
         {
-            runtime->guestFree(pktAddr);
             setReturnS32(ctx, -1);
             return;
         }
@@ -662,14 +677,7 @@ namespace ps2_stubs
 
         std::memcpy(pkt + headerQwc * 16u, src, totalImageBytes);
 
-        constexpr uint32_t GIF_CHANNEL = 0x1000A000;
-        constexpr uint32_t CHCR_STR_MODE0 = 0x101u;
-        auto &mem = runtime->memory();
-        mem.writeIORegister(GIF_CHANNEL + 0x10u, pktAddr);
-        mem.writeIORegister(GIF_CHANNEL + 0x20u, totalQwc & 0xFFFFu);
-        mem.writeIORegister(GIF_CHANNEL + 0x00u, CHCR_STR_MODE0);
-        mem.processPendingTransfers();
-        runtime->guestFree(pktAddr);
+        runtime->memory().submitGifPacket(GifPathId::Path3, pkt, static_cast<uint32_t>(hostPacket.size()), true);
 
         setReturnS32(ctx, 0);
     }
