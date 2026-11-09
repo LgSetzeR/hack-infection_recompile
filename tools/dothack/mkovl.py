@@ -17,7 +17,7 @@ segs=[(0x100000,mainimg,0x300800)]
 if ovsec:
     assert prg[:4]==b'MWo3'
     kind,load,tsz,dsz,bss=struct.unpack_from('<5I',prg,4)
-    body=prg[0x40:]
+    body=prg  # the MWo3 header is part of the image: the file loads whole at its load address
     segs.append((load,body,len(body)+bss))
     keep[idx[ovsec]]=2
 # symbols

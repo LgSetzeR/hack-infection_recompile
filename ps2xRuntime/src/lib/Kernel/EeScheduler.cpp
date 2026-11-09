@@ -784,7 +784,28 @@ void EeScheduler::dumpThreadsForDiagnostics() const
                   << std::hex << " entry=0x" << thread.entry
                   << " pc=0x" << context.pc
                   << " ra=0x" << GPR_U32(contextPtr, 31)
-                  << std::dec << " invocations=" << thread.invocations.size() << std::endl;
+                  << std::dec << " invocations=" << thread.invocations.size()
+                  << " wakeups=" << thread.wakeupCount << std::endl;
+        // LOCAL PATCH: PS2X_THREAD_STACK=1 adds sp and the code-looking words on the guest stack (a rough call chain).
+        static const bool s_stack = std::getenv("PS2X_THREAD_STACK") != nullptr;
+        if (s_stack)
+        {
+            const uint8_t *rdram = m_runtime.memory().getRDRAM();
+            const uint32_t sp = GPR_U32(contextPtr, 29);
+            std::fprintf(stderr, "    sp=%08x stack:", sp);
+            int shown = 0;
+            for (uint32_t off = 0; off < 0x800u && shown < 16; off += 4u)
+            {
+                uint32_t value = 0u;
+                std::memcpy(&value, rdram + ((sp + off) & 0x01FFFFFCu), sizeof(value));
+                if (value >= 0x00100000u && value < 0x00730600u && (value & 3u) == 0u)
+                {
+                    std::fprintf(stderr, " %x", value);
+                    ++shown;
+                }
+            }
+            std::fprintf(stderr, "\n");
+        }
     }
 
     // PS2X_PEEK=<addr>[:<words>],...: print guest memory words with each dump.

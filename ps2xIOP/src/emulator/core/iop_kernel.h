@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 
 #include "iop_cpu.h"
 
@@ -50,6 +51,11 @@ namespace ps2x::iop::detail
     public:
         explicit IopKernel(IopMemory &memory) noexcept;
 
+        // LOCAL PATCH: code that waits on an event flag outside an IOP thread (an RPC server run inline, a module's
+        // start routine) cannot block. Before giving up, the kernel calls this so the emulator can complete DMA
+        // transfers that are in flight and run their interrupt handlers (libsd's VoiceTransStatus waits that way).
+        void setWaitOutsideThreadHook(std::function<void()> hook) { m_waitOutsideThreadHook = std::move(hook); }
+
         void reset();
 
         [[nodiscard]] bool dispatchThreadImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle);
@@ -72,6 +78,7 @@ namespace ps2x::iop::detail
         [[nodiscard]] size_t threadCount() const noexcept { return m_threads.size(); }
 
     private:
+        std::function<void()> m_waitOutsideThreadHook;
         struct Semaphore
         {
             int id = 0;

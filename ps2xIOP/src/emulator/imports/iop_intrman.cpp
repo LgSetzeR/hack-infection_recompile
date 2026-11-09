@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "iop_intrman.h"
 
 #include "../core/iop_cpu.h"
@@ -28,6 +30,9 @@ namespace ps2x::iop::detail
             cpu.gpr[2] = value;
         };
 
+        static const bool s_trace = std::getenv("PS2X_IOP_IRQ_TRACE") != nullptr; // LOCAL DEBUG
+        if (s_trace && ordinal >= 4u && ordinal <= 7u)
+            std::fprintf(stderr, "[iop-irq] intrman ordinal %u a0=%u a1=0x%x a2=0x%x\n", static_cast<unsigned>(ordinal), a0, a1, a2);
         switch (ordinal)
         {
         case 3:
@@ -94,10 +99,15 @@ namespace ps2x::iop::detail
 
     bool IopIntrman::dispatchInterrupt(int irq, IopGuestExecutor &executor) const
     {
+        static const bool s_trace = std::getenv("PS2X_IOP_IRQ_TRACE") != nullptr; // LOCAL DEBUG
         const auto enabled = m_enabled.find(irq);
+        const auto handler = m_handlers.find(irq);
+        if (s_trace)
+            std::fprintf(stderr, "[iop-irq] %d enabled=%d handler=0x%x\n", irq,
+                         enabled != m_enabled.end() && enabled->second ? 1 : 0,
+                         handler != m_handlers.end() ? handler->second.function : 0u);
         if (enabled == m_enabled.end() || !enabled->second)
             return false;
-        const auto handler = m_handlers.find(irq);
         if (handler == m_handlers.end() || handler->second.function == 0u)
             return false;
 

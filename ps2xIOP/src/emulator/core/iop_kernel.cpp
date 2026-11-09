@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <cstdio>
 #include "iop_kernel.h"
 
 #include "iop_memory.h"
@@ -602,6 +604,9 @@ namespace ps2x::iop::detail
             }
             const uint32_t bits = cpu.gpr[5];
             const uint32_t mode = cpu.gpr[6];
+            if (ordinal == 10 && m_currentThread == nullptr && !eventSatisfied(event->second, bits, mode) &&
+                m_waitOutsideThreadHook)
+                m_waitOutsideThreadHook();
             if (eventSatisfied(event->second, bits, mode))
             {
                 if (cpu.gpr[7] != 0u)
@@ -623,7 +628,13 @@ namespace ps2x::iop::detail
                 cpu.yielded = true;
             }
             else
+            {
+                static const bool s_trace = std::getenv("PS2X_IOP_IRQ_TRACE") != nullptr; // LOCAL DEBUG
+                if (s_trace)
+                    std::fprintf(stderr, "[iop-irq] WaitEventFlag(%d, 0x%x) outside a thread: returns at once\n",
+                                 event->second.id, bits);
                 setV0(-418);
+            }
             return true;
         }
         case 13:

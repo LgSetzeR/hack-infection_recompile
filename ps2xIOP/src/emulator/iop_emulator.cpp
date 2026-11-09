@@ -119,6 +119,30 @@ namespace ps2x::iop::detail
               loadcore(memory, imports)
         {
             reset();
+            // LOCAL PATCH: see IopKernel::setWaitOutsideThreadHook. Pretend the time until the next DMA completion
+            // has passed and run the completion interrupts now.
+            kernel.setWaitOutsideThreadHook([this]()
+            {
+                // PCSX2's SPU2 core finishes a DMA as its own clock runs: step it forward (up to ~10 ms of IOP time)
+                // until it raises the completion interrupt.
+                if (memory.spu2().pcsx2())
+                {
+                    for (int step = 0; step < 64 && !memory.spu2().hasPendingIrqs(); ++step)
+                    {
+                        totalCycles += 6144u;
+                        memory.spu2().advanceTo(totalCycles);
+                    }
+                }
+                schedulePendingDma();
+                if (pendingDmaInterrupts.empty() || servicingDmaInterrupts)
+                    return;
+                if (nextDmaInterruptCycle != UINT64_MAX && totalCycles < nextDmaInterruptCycle)
+                    totalCycles = nextDmaInterruptCycle;
+                const uint32_t control = memory.interruptControl();
+                memory.setInterruptControl(1u);
+                servicePendingDmaInterrupts();
+                memory.setInterruptControl(control);
+            });
         }
 
         void reset()
@@ -520,12 +544,72 @@ namespace ps2x::iop::detail
                 return !cpu.stopped;
             }
 
+            if (retTraceEnabled())
+                retTrace(cpu);
             const bool running = cpuCore.executeInstructionInline(cpu);
             if (memory.hasDmaStart() || memory.spu2().hasPendingIrqs())
                 schedulePendingDma();
             ++totalInstructions;
             ++totalCycles;
             return running;
+        }
+
+        // LOCAL DEBUG: PS2X_IOP_RET_TRACE=MODULE+hexoff[,MODULE+hexoff...] logs a0-a3 when the IOP enters each function
+        // and v0 when it returns to the caller ([iop-ret]).
+        static bool retTraceEnabled()
+        {
+            static const bool s_enabled = std::getenv("PS2X_IOP_RET_TRACE") != nullptr;
+            return s_enabled;
+        }
+
+        void retTrace(IopCpuState &cpu)
+        {
+            struct Target { std::string module; uint32_t offset; };
+            static std::vector<Target> s_targets = []() {
+                std::vector<Target> targets;
+                std::string spec = std::getenv("PS2X_IOP_RET_TRACE");
+                size_t start = 0;
+                while (start < spec.size())
+                {
+                    size_t end = spec.find(',', start);
+                    if (end == std::string::npos) end = spec.size();
+                    const std::string item = spec.substr(start, end - start);
+                    const size_t plus = item.find('+');
+                    if (plus != std::string::npos)
+                        targets.push_back({item.substr(0, plus), static_cast<uint32_t>(std::strtoul(item.c_str() + plus + 1, nullptr, 16))});
+                    start = end + 1;
+                }
+                return targets;
+            }();
+            static std::vector<std::pair<uint32_t, std::string>> s_pending; // return address, label
+            const uint32_t pc = cpu.pc & 0x1FFFFFFFu;
+            for (size_t i = 0; i < s_pending.size(); ++i)
+            {
+                if (s_pending[i].first == pc)
+                {
+                    std::fprintf(stderr, "[iop-ret] %s -> v0=0x%x (%d)\n", s_pending[i].second.c_str(), cpu.gpr[2],
+                                 static_cast<int>(cpu.gpr[2]));
+                    s_pending.erase(s_pending.begin() + static_cast<long>(i));
+                    break;
+                }
+            }
+            for (const auto &[id, module] : modules)
+            {
+                if (pc < module.base || pc >= module.base + module.size)
+                    continue;
+                for (const Target &target : s_targets)
+                {
+                    if (module.name == target.module && pc == module.base + target.offset)
+                    {
+                        const std::string label = target.module + "+" + std::to_string(target.offset);
+                        std::fprintf(stderr, "[iop-ret] %s(a0=0x%x a1=0x%x a2=0x%x a3=0x%x) ra=0x%x\n", label.c_str(),
+                                     cpu.gpr[4], cpu.gpr[5], cpu.gpr[6], cpu.gpr[7], cpu.gpr[31]);
+                        if (s_pending.size() < 64u)
+                            s_pending.push_back({cpu.gpr[31] & 0x1FFFFFFFu, label});
+                    }
+                }
+                break;
+            }
         }
 
         // Diagnostics: PS2X_IOP_PC_STATS samples the IOP program counter every 1024

@@ -805,6 +805,15 @@ namespace ps2_stubs
                     const uint32_t buffered = bufferedCdStreamSectors(runtime);
                     const uint32_t needed = wakeSectors > buffered ? wakeSectors - buffered : 1u;
                     const uint64_t wakeTick = cdStreamWakeTickForSectors(runtime, needed);
+                    if (std::getenv("PS2X_CD_TRACE"))
+                    {
+                        static uint32_t s_waits = 0u; // LOCAL DEBUG
+                        if ((++s_waits % 60u) == 1u)
+                            std::fprintf(stderr, "[sceCdStRead] wait x%u lbn=0x%x remaining=%u buffered=%u needed=%u now=%llu wake=%llu\n",
+                                         s_waits, g_cdStreamingLbn, remaining, buffered, needed,
+                                         static_cast<unsigned long long>(currentCdStreamTick(runtime)),
+                                         static_cast<unsigned long long>(wakeTick));
+                    }
                     runtime->eeScheduler().waitVSync(
                         wakeTick - 1u,
                         -1,
@@ -928,6 +937,13 @@ namespace ps2_stubs
                                        ? readableCdStreamSectors(runtime)
                                        : remaining;
         const uint32_t sectors = std::min(remaining, available);
+        if (sectors == 0u && std::getenv("PS2X_CD_TRACE"))
+        {
+            static uint32_t s_empty = 0u; // LOCAL DEBUG
+            if ((++s_empty % 120u) == 1u)
+                std::fprintf(stderr, "[sceCdStRead] nothing readable x%u: lbn=0x%x end=0x%x buffered=%u remaining=%u\n",
+                             s_empty, g_cdStreamingLbn, g_cdStreamingEndLbn, bufferedCdStreamSectors(runtime), remaining);
+        }
         if (sectors == 0u)
         {
             if (g_cdStreamingEndLbn != 0xFFFFFFFFu && g_cdStreamingLbn >= g_cdStreamingEndLbn)

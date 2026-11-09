@@ -8,6 +8,7 @@
 #include "game_overrides.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
+#include "runtime/ee_scheduler.h"
 #include <ps2_recompiled_functions.h>
 
 #include <cstdio>
@@ -71,9 +72,54 @@ namespace
         selectOverlay(*runtime, static_cast<int>(kind), name);
     }
 
+    // sceDevctl goes to the IOP's FILEIO through SIF RPC and waits on a semaphore that _sceFs_Rcv_Intr signals; the
+    // runtime handles the rest of the EE file API on the host (sceOpen/sceRead/...), so that interrupt never comes.
+    // mwBload only uses it to set the drive's read mode: report success and clear the output buffer.
+    constexpr uint32_t kSceDevctl = 0x00120218u;
+
+    void hookSceDevctl(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)runtime;
+        const uint32_t sp = GPR_U32(ctx, 29);
+        const uint32_t buf = GPR_U32(ctx, 8);  // $t0 (EABI 5th argument)
+        const uint32_t buflen = GPR_U32(ctx, 9); // $t1
+        (void)sp;
+        if (buf != 0u && buflen != 0u && buflen <= 0x1000u)
+            std::memset(rdram + (buf & 0x01FFFFFFu), 0, buflen);
+        SET_GPR_U32(ctx, 2, 0u);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    // On hardware sceGsSyncV busy-polls the GS, so while the main thread (priority 0) waits for VSync no lower
+    // priority thread runs. The runtime blocks it instead, and the game's idle thread (ccThEndProcess, priority 127)
+    // then calls WakeupThread(main) in a tight loop: the wakeup count reached hundreds of thousands, main's
+    // SleepThread stopped sleeping, and the movie reader thread (priority 20) never ran again. Drop wakeups that a
+    // lower priority thread aims at a thread waiting for VSync: on hardware that waker could not have been running.
+    constexpr uint32_t kWakeupThread = 0x001197D0u;
+    PS2Runtime::RecompiledFunction g_originalWakeupThread = nullptr;
+
+    void hookWakeupThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &ee = runtime->eeScheduler();
+        const int targetId = static_cast<int>(GPR_U32(ctx, 4));
+        const GuestThread *target = ee.thread(targetId);
+        const GuestThread *self = ee.thread(ee.currentThreadId());
+        if (target && self && target->status == EeThreadStatus::Waiting && target->wait.reason == EeWaitReason::VSync &&
+            self->currentPriority > target->currentPriority)
+        {
+            SET_GPR_U32(ctx, 2, static_cast<uint32_t>(targetId));
+            ctx->pc = GPR_U32(ctx, 31);
+            return;
+        }
+        g_originalWakeupThread(rdram, ctx, runtime);
+    }
+
     void applyDothackInfection(PS2Runtime &runtime)
     {
+        g_originalWakeupThread = runtime.lookupFunction(kWakeupThread);
+        runtime.replaceFunction(kWakeupThread, &hookWakeupThread);
         runtime.replaceFunction(kMwBload, &hookMwBload);
+        runtime.replaceFunction(kSceDevctl, &hookSceDevctl);
         // ccHeap::InitFirst mallocs one ~25 MB pool from the end of the program; the runtime heap must reach the
         // bottom of the main thread's stack (32 KB at the top of RAM) like the kernel's.
         g_ps2GuestHeapEndOverride = 0x01FF8000u;
