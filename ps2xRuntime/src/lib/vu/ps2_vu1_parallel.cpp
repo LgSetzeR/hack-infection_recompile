@@ -75,7 +75,7 @@ namespace
 #endif
     }
 
-    inline void pause()
+    inline void cpuPause()
     {
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
         _mm_pause();
@@ -158,7 +158,7 @@ void VU1Interpreter::Parallel::workerMain()
         // Runs come in bursts (one per MSCAL/MSCNT of a chain): spin a little before sleeping.
         if (++idle < 4096u)
         {
-            pause();
+            cpuPause();
             continue;
         }
         std::unique_lock<std::mutex> lock(sleepMutex);
@@ -304,7 +304,7 @@ bool VU1Interpreter::Parallel::commitFront(bool wait)
                         }
                         continue;
                     }
-                    pause();
+                    cpuPause();
                 }
                 const auto waited = std::chrono::steady_clock::now() - start;
                 stats.waited += waited;

@@ -476,6 +476,11 @@ file(GLOB RUNNER_VU1_SRC_FILES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/vu1/*.cpp"
 )
 list(APPEND RUNNER_SRC_FILES ${RUNNER_VU1_SRC_FILES})
+# LOCAL PATCH (.hack): game-specific runtime code that is tracked in git (overlay glue, overrides).
+file(GLOB_RECURSE RUNNER_GAME_SRC_FILES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/games/*.cpp"
+)
+list(APPEND RUNNER_SRC_FILES ${RUNNER_GAME_SRC_FILES})
 # LOCAL PATCH: Shinobi's translated programs are huge (3-5 MB each); batching them into one unity translation unit made
 # a single compiler process run for an hour and use many GB. As separate sources they compile in parallel.
 if(RUNNER_VU1_SRC_FILES)

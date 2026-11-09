@@ -1,3 +1,6 @@
+#if !defined(_MSC_VER) && !defined(_ReturnAddress)
+#define _ReturnAddress() __builtin_return_address(0) // LOCAL PATCH: GCC/Clang build
+#endif
 #include "ThreadNaming.h"
 #if defined(_MSC_VER)
 #include <intrin.h>

@@ -128,14 +128,14 @@ namespace
             auto a = fresh();
             const uint64_t exactBefore = ps2x::vu1c::g_exactCalls.load();
             alignas(16) float fastOut[4];
-            _mm_storeu_ps(fastOut, a->fmacVec<ps2x::vu1c::kFmacOpmula, false>(0u, dest, lv, rv, _mm_setzero_ps()));
+            _mm_storeu_ps(fastOut, a->template fmacVec<ps2x::vu1c::kFmacOpmula, false>(0u, dest, lv, rv, _mm_setzero_ps()));
             if (ps2x::vu1c::g_exactCalls.load() == exactBefore)
                 ++fastTaken;
             auto b = fresh();
             alignas(16) float exactOut[4];
             __m128 product = _mm_blend_ps(_mm_mul_ps(lv, rv), _mm_setzero_ps(), 0x8);
             _mm_storeu_ps(exactOut, product);
-            b->fmacVecExact<ps2x::vu1c::kFmacOpmula, false>(0u, dest, lv, rv, _mm_setzero_ps(), exactOut);
+            b->template fmacVecExact<ps2x::vu1c::kFmacOpmula, false>(0u, dest, lv, rv, _mm_setzero_ps(), exactOut);
             ++cases;
             bool bad = false;
             for (int c = 0; c < 3; ++c)
@@ -210,11 +210,11 @@ namespace
             auto a = fresh();
             const uint64_t exactBefore = ps2x::vu1c::g_exactCalls.load();
             alignas(16) float fastOut[4], exactOut[4];
-            _mm_storeu_ps(fastOut, a->fmacVec<kKind, kProductSum>(0u, dest, lv, rv, accv));
+            _mm_storeu_ps(fastOut, a->template fmacVec<kKind, kProductSum>(0u, dest, lv, rv, accv));
             if (ps2x::vu1c::g_exactCalls.load() == exactBefore)
                 ++fastTaken;
             auto b = fresh();
-            b->fmacVecExact<kKind, kProductSum>(0u, dest, lv, rv, accNorm, exactOut);
+            b->template fmacVecExact<kKind, kProductSum>(0u, dest, lv, rv, accNorm, exactOut);
             bool bad = false;
             for (int c = 0; c < 4; ++c)
                 if ((lanes >> c) & 1u)
@@ -228,10 +228,10 @@ namespace
             auto la = fresh();
             __m128i signAcc = _mm_setzero_si128(), minAbs = _mm_set1_epi32(-1);
             alignas(16) float liteOut[4], liteExactOut[4];
-            _mm_storeu_ps(liteOut, la->fmacLite<kKind, kProductSum>(dest, lv, rv, accv, signAcc, minAbs));
+            _mm_storeu_ps(liteOut, la->template fmacLite<kKind, kProductSum>(dest, lv, rv, accv, signAcc, minAbs));
             la->foldLite(signAcc, minAbs);
             auto lb = fresh();
-            lb->fmacVecExact<kKind, kProductSum, true>(0u, dest, lv, rv, accNorm, liteExactOut);
+            lb->template fmacVecExact<kKind, kProductSum, true>(0u, dest, lv, rv, accNorm, liteExactOut);
             lb->foldLite(_mm_setzero_si128(), _mm_set1_epi32(-1));
             for (int c = 0; c < 4; ++c)
                 if ((lanes >> c) & 1u)

@@ -1,5 +1,6 @@
 #ifndef PS2_VU1_COMPILED_H
 #define PS2_VU1_COMPILED_H
+#include <cstdio> // LOCAL PATCH: GCC needs it for std::fprintf
 
 // Runtime support for VU1 micro programs translated ahead of time to C++ by
 // ps2xRuntime/tools/vu1rec.py.
