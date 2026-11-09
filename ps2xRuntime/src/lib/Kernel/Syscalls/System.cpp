@@ -1,6 +1,10 @@
 #include "Common.h"
 #include "System.h"
 
+// LOCAL PATCH: games whose own allocator takes almost all of RAM through malloc (.hack: a pool up to 0x01FFE000)
+// raise the runtime heap's end through this; 0 keeps the default.
+uint32_t g_ps2GuestHeapEndOverride = 0u;
+
 namespace ps2_syscalls
 {
     void GsSetCrt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -500,7 +504,9 @@ namespace ps2_syscalls
                 const uint32_t requestedSize = static_cast<uint32_t>(stackSizeSigned);
                 if (requestedSize < PS2_RAM_SIZE)
                 {
-                    sp = PS2_RAM_SIZE - requestedSize;
+                    // LOCAL PATCH: the kernel puts a stack of -1 in the last stack_size bytes of RAM and returns its
+                    // top; returning its bottom made the stack grow into the heap (.hack's ccHeap pool).
+                    sp = PS2_RAM_SIZE;
                 }
                 else
                 {
@@ -527,7 +533,9 @@ namespace ps2_syscalls
         sp &= ~0xFu;
         if (stack == 0xFFFFFFFFu)
         {
-            initialStack = sp;
+            initialStack = (stackSizeSigned > 0 && static_cast<uint32_t>(stackSizeSigned) < PS2_RAM_SIZE)
+                               ? PS2_RAM_SIZE - static_cast<uint32_t>(stackSizeSigned)
+                               : sp;
         }
         else if (stack != 0u)
         {
@@ -547,7 +555,7 @@ namespace ps2_syscalls
         const uint32_t heapBase = (heapBaseRaw + 0xFu) & ~0xFu;
 
         // Silent Hill and other games often pass -1 (0xFFFFFFFF) to mean "rest of RAM".
-        static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
+        const uint32_t kDefaultGuestHeapEnd = g_ps2GuestHeapEndOverride ? g_ps2GuestHeapEndOverride : 0x01F00000u;
         uint32_t heapLimit = kDefaultGuestHeapEnd;
 
         if (heapSize != 0u && heapSize != 0xFFFFFFFFu)
@@ -587,7 +595,7 @@ namespace ps2_syscalls
     {
         (void)rdram;
 
-        static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
+        const uint32_t kDefaultGuestHeapEnd = g_ps2GuestHeapEndOverride ? g_ps2GuestHeapEndOverride : 0x01F00000u;
 
         const uint32_t ret = runtime
                                  ? runtime->guestHeapLimit()

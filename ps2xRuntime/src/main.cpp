@@ -213,16 +213,20 @@ namespace
     }
 }
 
+#if defined(PS2X_HAVE_PGS) // LOCAL PATCH: the PCSX2 GS bridge is only built with paraLLEl-GS
 namespace ps2x::pcsx2gs
 {
     int replayMain();
 }
+#endif
 
 int main(int argc, char *argv[])
 {
     // PS2X_PCSX2_REPLAY=<recording>: replay a recorded GS stream through the PCSX2 bridge and exit (no game is run).
+#if defined(PS2X_HAVE_PGS)
     if (const int replayed = ps2x::pcsx2gs::replayMain(); replayed >= 0)
         return replayed;
+#endif
     // LOCAL PATCH: 1 ms timers and non-blocking log writes, before anything else runs.
     ps2x::sysstats::startAsyncStderr();
     ps2x::sysstats::installCrashReporter();

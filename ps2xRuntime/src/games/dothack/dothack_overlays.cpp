@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstring>
 
+extern uint32_t g_ps2GuestHeapEndOverride;
+
 void ps2xRegisterOverlay_gcmn(PS2Runtime &runtime);
 void ps2xRegisterOverlay_demo(PS2Runtime &runtime);
 void ps2xRegisterOverlay_desktop(PS2Runtime &runtime);
@@ -72,6 +74,9 @@ namespace
     void applyDothackInfection(PS2Runtime &runtime)
     {
         runtime.replaceFunction(kMwBload, &hookMwBload);
+        // ccHeap::InitFirst mallocs one ~25 MB pool from the end of the program; the runtime heap must reach the
+        // bottom of the main thread's stack (32 KB at the top of RAM) like the kernel's.
+        g_ps2GuestHeapEndOverride = 0x01FF8000u;
     }
 }
 

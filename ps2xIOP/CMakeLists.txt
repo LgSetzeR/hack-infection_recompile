@@ -55,8 +55,14 @@ add_library(ps2x_spu2_pcsx2 STATIC
     ${PS2X_PCSX2_SRC_DIR}/SPU2/ReverbResample.cpp
     ${PS2X_PCSX2_SRC_DIR}/SPU2/spu2sys.cpp
     src/emulator/spu2pcsx2/spu2_port.cpp
+    src/emulator/spu2pcsx2/spu2_debug_counters.cpp
 )
 target_compile_features(ps2x_spu2_pcsx2 PUBLIC cxx_std_20)
+# LOCAL PATCH: with GCC/Clang PCSX2's __forceinline functions (GetMemPtr, TimeUpdate, ...) get no out-of-line copy,
+# but spu2_port.cpp calls them from another translation unit.
+if(NOT MSVC)
+    target_compile_options(ps2x_spu2_pcsx2 PRIVATE -fkeep-inline-functions)
+endif()
 target_include_directories(ps2x_spu2_pcsx2 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/emulator/spu2pcsx2/shim
     ${PS2X_PCSX2_SRC_DIR}

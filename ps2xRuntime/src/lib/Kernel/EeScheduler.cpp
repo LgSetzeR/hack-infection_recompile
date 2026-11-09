@@ -456,9 +456,16 @@ void EeScheduler::run()
                                     kind == GuestInvocationKind::Alarm;
             }
             m_guestExecuting.store(true, std::memory_order_release);
+            const uint32_t enterPc = context.pc;
             function(m_rdram, &context, &m_runtime);
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
+            // LOCAL PATCH: a thread that falls off its entry function becomes dormant; say where it happened.
+            if (context.pc == 0u && running->invocations.empty())
+            {
+                std::fprintf(stderr, "[ee] thread %d returned to 0 from the function at 0x%x (ra=0x%x sp=0x%x)\n",
+                             static_cast<int>(running->id), enterPc, getRegU32(&context, 31), getRegU32(&context, 29));
+            }
         }
         catch (const EeDispatcherTransfer &)
         {

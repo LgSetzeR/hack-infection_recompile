@@ -39,6 +39,9 @@
 #include "runtime/ps2_intro_video.h"
 #include "runtime/ps2_ingame_menu.h"
 #include <memory>
+#include <atomic>
+// LOCAL PATCH: declared at global scope; a block-scope extern inside the anonymous namespace below names a different variable under GCC.
+extern std::atomic<uint64_t> g_ps2SwapCount;
 
 namespace
 {
@@ -175,12 +178,14 @@ struct ProgramHeader
     uint32_t align;
 };
 
+extern uint32_t g_ps2GuestHeapEndOverride; // Kernel/Syscalls/System.cpp (LOCAL PATCH)
+#define kGuestHeapHardLimit (g_ps2GuestHeapEndOverride ? g_ps2GuestHeapEndOverride : 0x01F00000u)
+
 namespace
 {
     constexpr uint32_t kGuestHeapDefaultBase = 0x00100000u;
     constexpr uint32_t kGuestHeapDefaultAlignment = 16u;
     constexpr uint32_t kGuestHeapSafetyPad = 0x1000u;
-    constexpr uint32_t kGuestHeapHardLimit = 0x01F00000u;
 
     // Interrupt/alarm/callback handlers run on the EE kernel stack on hardware,
     // which lives below the user area (0x00080000). Keep their stacks there:
@@ -786,7 +791,6 @@ static void PerfWriteRow(double seconds, uint64_t tick, double presentFps, doubl
     // the shown picture and can miss small changes. If swap_fps is about 60 while game_fps is about 50, the "repeats" are
     // a measuring artefact; if both are about 50, the game really makes fewer new frames.
     static uint64_t s_lastSwaps = 0u;
-    extern std::atomic<uint64_t> g_ps2SwapCount;
     const uint64_t swapsNow = g_ps2SwapCount.load(std::memory_order_relaxed);
     const double swapFps = static_cast<double>(swapsNow - s_lastSwaps) / seconds;
     s_lastSwaps = swapsNow;
@@ -3931,7 +3935,7 @@ void main()
         void drawFps(const Rectangle &picture)
         {
             const double now = GetTime();
-            extern std::atomic<uint64_t> g_ps2SwapCount; // the game's own buffer swaps: this is the counter that ticks on every path
+            // (declared at file scope) // the game's own buffer swaps: this is the counter that ticks on every path
             const uint64_t frames = g_ps2SwapCount.load(std::memory_order_relaxed);
             if (now - fpsTime >= 0.5)
             {

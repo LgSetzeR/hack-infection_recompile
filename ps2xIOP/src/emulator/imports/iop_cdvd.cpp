@@ -664,11 +664,21 @@ namespace ps2x::iop::detail
                 // LOCAL DEBUG (PS2X_IOP_WATCH=1): every disc read (the sound banks and room assets load through here).
                 static const bool s_log = []() { const char *e = std::getenv("PS2X_IOP_WATCH"); return e && e[0] == '1'; }();
                 if (s_log)
-                    std::fprintf(stderr, "[snd-cd] read lsn=%u sectors=%u -> iop 0x%x\n", lsn, sectors, destination);
+                {
+                    buildVirtualIso();
+                    IsoNode *n = fileForSector(lsn);
+                    std::fprintf(stderr, "[snd-cd] read lsn=%u sectors=%u -> iop 0x%x file=%s (lsn %u)\n", lsn, sectors,
+                                 destination, n ? n->identifier.c_str() : "-", n ? n->lsn : 0u);
+                }
             }
             const uint64_t byteCount64 = static_cast<uint64_t>(sectors) * kSectorSize;
-            if (byteCount64 > IopMemory::RamSize || !memory.ownsRamRange(destination, static_cast<size_t>(byteCount64)))
+            // LOCAL PATCH: the drive DMAs into any IOP RAM; .hack's sound driver reads into a buffer that no allocation
+            // covers (ownsRamRange rejected it, so SNDBASE retried the read forever).
+            if (byteCount64 > IopMemory::RamSize || (destination & 0x1FFFFFu) + byteCount64 > IopMemory::RamSize)
             {
+                if (std::getenv("PS2X_IOP_WATCH"))
+                    std::fprintf(stderr, "[snd-cd] read rejected: destination 0x%x size %llu\n", destination,
+                                 static_cast<unsigned long long>(byteCount64));
                 lastError = kCdvdErrorRead;
                 return false;
             }
@@ -708,6 +718,8 @@ namespace ps2x::iop::detail
 
             if (!read || !memory.writeRam(destination, bytes.data(), bytes.size()))
             {
+                if (std::getenv("PS2X_IOP_WATCH"))
+                    std::fprintf(stderr, "[snd-cd] read FAILED lsn=%u sectors=%u read=%d\n", lsn, sectors, read ? 1 : 0);
                 lastError = kCdvdErrorRead;
                 return false;
             }
