@@ -1833,6 +1833,25 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
                              static_cast<uint32_t>(command.bitbltbuf.dpsm), command.bitbltbuf.sbp,
                              static_cast<uint32_t>(command.trxpos.dsax), static_cast<uint32_t>(command.trxpos.dsay),
                              static_cast<uint32_t>(command.trxreg.rrw), static_cast<uint32_t>(command.trxreg.rrh));
+            // LOCAL DEBUG: PS2X_GS_VRAM_DUMP=<file prefix> (with PS2X_GS_DRAW_TRACE active) saves the whole graphics memory
+            // just before the first few uploads to DBP 15872 in the trace window.
+            if (drawTraceActive(m_privRegs) && command.bitbltbuf.dpsm != 0u)
+            {
+                static const char *s_dump = std::getenv("PS2X_GS_VRAM_DUMP");
+                static unsigned s_dumped = 0;
+                if (s_dump && s_dumped < 80u && m_backend)
+                {
+                    m_backend->Flush();
+                    m_backend->Sync(GSSyncReason::DebugReadback);
+                    char path[512];
+                    std::snprintf(path, sizeof(path), "%s_%03u_dbp%u.bin", s_dump, s_dumped++, command.bitbltbuf.dbp);
+                    if (FILE *f = std::fopen(path, "wb"))
+                    {
+                        std::fwrite(m_localMemoryStorage, 1, m_localMemorySize, f);
+                        std::fclose(f);
+                    }
+                }
+            }
             if (backendTransfer)
                 m_backend->BeginTransfer(command);
         }
@@ -2048,9 +2067,9 @@ void GS::vertexKick(bool drawing)
                          vl.x, vl.y, vl.r, vl.g, vl.b, vl.a, vl.u >> 4, vl.v >> 4,
                          static_cast<unsigned long long>(m_privRegs->pmode), static_cast<unsigned long long>(m_privRegs->dispfb1),
                          static_cast<unsigned long long>(m_privRegs->dispfb2), static_cast<unsigned long long>(m_privRegs->display2));
-            std::fprintf(stderr, "[gs:verts] cbp=%u cpsm=%x csm=%u csa=%u texa=%u,%u,%u",
+            std::fprintf(stderr, "[gs:verts] cbp=%u cpsm=%x csm=%u csa=%u cld=%u texa=%u,%u,%u",
                          c.tex0.cbp, static_cast<uint32_t>(c.tex0.cpsm), static_cast<uint32_t>(c.tex0.csm),
-                         static_cast<uint32_t>(c.tex0.csa), static_cast<uint32_t>(batch.state.texa.ta0),
+                         static_cast<uint32_t>(c.tex0.csa), static_cast<uint32_t>(c.tex0.cld), static_cast<uint32_t>(batch.state.texa.ta0),
                          static_cast<uint32_t>(batch.state.texa.aem), static_cast<uint32_t>(batch.state.texa.ta1));
             for (uint32_t i = 0; i < needed; ++i)
             {

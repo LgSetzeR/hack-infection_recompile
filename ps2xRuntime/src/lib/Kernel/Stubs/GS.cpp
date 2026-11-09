@@ -1013,10 +1013,12 @@ namespace ps2_stubs
         uint32_t psm = getRegU32(ctx, 5);
         uint32_t w = getRegU32(ctx, 6);
         uint32_t h = getRegU32(ctx, 7);
-        const uint32_t ztest = readStackU32(rdram, ctx, 16);
-        const uint32_t zpsm = readStackU32(rdram, ctx, 20);
-        const uint32_t clear = readStackU32(rdram, ctx, 24);
-        (void)clear;
+        // LOCAL FIX: the trailing arguments come in t0-t2 (EE EABI), like sceGsSetDefDBuffDc; decodeGsTrailingArgs3
+        // falls back to the stack for callers that pass them there.
+        const GsTrailingArgs3 trailing = decodeGsTrailingArgs3(rdram, ctx);
+        const uint32_t ztest = trailing.arg0;
+        const uint32_t zpsm = trailing.arg1;
+        const uint32_t clear = trailing.arg2;
 
         if (w == 0u)
         {
@@ -1048,10 +1050,16 @@ namespace ps2_stubs
         db.disp[0].bgcolor = 0u;
         db.disp[1] = db.disp[0];
 
-        db.giftag0 = {makeGiftagAplusD(14u), 0x0E0E0E0E0E0E0E0EULL};
+        db.giftag0 = {makeGiftagAplusD(clear != 0u ? 14u : 8u), 0x0E0E0E0E0E0E0E0EULL};
         seedGsDrawEnv1(db.draw0, drawWidth, drawHeight, 0u, fbw, psm, zbufAddr, zpsm, ztest, false);
         db.giftag1 = db.giftag0;
         seedGsDrawEnv1(db.draw1, drawWidth, drawHeight, 0u, fbw, psm, zbufAddr, zpsm, ztest, false);
+        // libgraph appends a clear sprite (colour and Z) that sceGsSwapDBuff sends with the drawing environment.
+        if (clear != 0u)
+        {
+            seedGsClearPacket(db.clear0, drawWidth, drawHeight, 0u, ztest, false);
+            seedGsClearPacket(db.clear1, drawWidth, drawHeight, 0u, ztest, false);
+        }
 
         if (!writeGsDBuff(rdram, envAddr, db))
         {
@@ -1293,6 +1301,11 @@ namespace ps2_stubs
                 applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw0), 8u);
             else
                 applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw1), 8u);
+            // LOCAL FIX: send the clear sprite too when the buffer has one (sceGsSetDefDBuff with clear=1, or the game's own).
+            const GsClearMem &clear = (which == 0u) ? db.clear0 : db.clear1;
+            const uint32_t nloop = static_cast<uint32_t>(((which == 0u) ? db.giftag0.lo : db.giftag1.lo) & 0x7FFFu);
+            if (nloop >= 14u && hasSeededGsClearPacket(clear))
+                applyGsClearPacket(runtime, clear);
         };
         if (deferred)
         {

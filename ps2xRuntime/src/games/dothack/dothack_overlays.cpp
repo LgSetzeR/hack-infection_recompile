@@ -41,6 +41,21 @@ namespace
         static const long s_after = []() { const char *e = std::getenv("PS2X_DOTHACK_AUTONEWGAME"); return e ? std::atol(e) : -1; }();
         static long s_calls = 0;
         const uint32_t ra = GPR_U32(ctx, 31);
+        static const bool s_trace = std::getenv("PS2X_DOTHACK_MENUTRACE") != nullptr;
+        if (s_trace)
+        {
+            auto rd = [&](uint32_t a) { uint32_t v = 0; std::memcpy(&v, rdram + (a & 0x01FFFFFFu), 4); return v; };
+            const uint32_t self = GPR_U32(ctx, 4);
+            const uint32_t pad = rd(0x0037faf0u - 0x7210u);
+            uint32_t cur[7] = {rd(self + 0x1e8u), rd(self + 0x1f0u), rd(self + 0x210u), rd(pad + 0x2d0u), rd(pad + 0x2d4u), rd(pad + 0x2d8u), rd(self + 4u)};
+            static uint32_t s_last[7] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+            if (std::memcmp(cur, s_last, sizeof(cur)) != 0)
+            {
+                std::memcpy(s_last, cur, sizeof(cur));
+                std::fprintf(stderr, "[menu] t=%llu self=%x state=%x sub=%x cur=%x pad=%x/%x/%x flags=%x\n",
+                             static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()), self, cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6]);
+            }
+        }
         g_origOpeningMain(rdram, ctx, runtime);
         if (s_after >= 0 && ctx->pc == ra && ++s_calls > s_after && GPR_U32(ctx, 2) == 0u)
         {
@@ -83,17 +98,94 @@ namespace
         for (int i = 0; i < 39 && name; ++i)
             if (!(text[i] = static_cast<char>(rdram[(name + i) & 0x01FFFFFFu])))
                 break;
+        uint32_t indexCount = 0;
+        std::memcpy(&indexCount, rdram + ((stream + 0x38u) & 0x01FFFFFFu), 4);
+        std::fprintf(stderr, "[dothack]   stream %x has %u index entries now (t=%llu)\n", stream, indexCount,
+                     static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()));
         g_origSetAnmByName(rdram, ctx, runtime);
         uint32_t data = 0;
         std::memcpy(&data, rdram + ((self + 0xFCu) & 0x01FFFFFFu), 4);
-        std::fprintf(stderr, "[dothack] ccAnm::SetAnm(stream=%x, \"%s\") from %x -> v0=%x data=%x\n", stream, text, ra,
-                     GPR_U32(ctx, 2), data);
+        std::fprintf(stderr, "[dothack] ccAnm::SetAnm(self=%x stream=%x, \"%s\") from %x -> v0=%x data=%x pcOk=%d\n", self, stream, text, ra,
+                     GPR_U32(ctx, 2), data, ctx->pc == ra ? 1 : 0);
+    }
+
+    PS2Runtime::RecompiledFunction g_origGetChunk = nullptr;
+    void traceGetChunk(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ra = GPR_U32(ctx, 31), name = GPR_U32(ctx, 5);
+        char text[40] = {};
+        for (int i = 0; i < 39 && name; ++i)
+            if (!(text[i] = static_cast<char>(rdram[(name + i) & 0x01FFFFFFu])))
+                break;
+        g_origGetChunk(rdram, ctx, runtime);
+        if (ra == 0x151c88u && ctx->pc == ra)
+            std::fprintf(stderr, "[dothack]   GetChunkAdrsF(\"%s\") -> %x\n", text, GPR_U32(ctx, 2));
+    }
+
+    // PS2X_DOTHACK_OBJTRACE=1 (debug): ccObj::Draw inputs (anm alpha, obj transparency, model state).
+    PS2Runtime::RecompiledFunction g_origObjDraw = nullptr;
+    void traceObjDraw(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static unsigned s_n = 0;
+        const uint32_t obj = GPR_U32(ctx, 4);
+        if ((s_n++ % 600u) < 24u)
+        {
+            auto rd = [&](uint32_t a) { uint32_t v = 0; std::memcpy(&v, rdram + (a & 0x01FFFFFFu), 4); return v; };
+            float tr = 0.f;
+            std::memcpy(&tr, rdram + ((obj + 0x84u) & 0x01FFFFFFu), 4);
+            std::fprintf(stderr, "[obj] t=%llu obj=%x alpha=%f tr=%f flags8c=%x model=%x a2=%u a0=%x 9c=%x 80=%x\n",
+                         static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()), obj, ctx->f[12], tr,
+                         rdram[(obj + 0x8cu) & 0x01FFFFFFu], rd(obj + 0x94u), rdram[(obj + 0xa2u) & 0x01FFFFFFu],
+                         rdram[(obj + 0xa0u) & 0x01FFFFFFu], rd(obj + 0x9cu), rd(obj + 0x80u));
+        }
+        g_origObjDraw(rdram, ctx, runtime);
+    }
+
+    PS2Runtime::RecompiledFunction g_origBBox = nullptr;
+    void traceBBox(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static unsigned s_hist[4] = {};
+        static unsigned s_n = 0;
+        const uint32_t ra = GPR_U32(ctx, 31);
+        const uint32_t view = GPR_U32(ctx, 5), mtx = GPR_U32(ctx, 6);
+        g_origBBox(rdram, ctx, runtime);
+        if (ctx->pc != ra)
+            return;
+        ++s_hist[GPR_U32(ctx, 2) & 3u];
+        if ((++s_n % 2000u) == 0u)
+        {
+            float m[16], v[16];
+            std::memcpy(m, rdram + (mtx & 0x01FFFFFFu), 64);
+            std::memcpy(v, rdram + ((view + 0xd0u) & 0x01FFFFFFu), 64);
+            std::fprintf(stderr, "[bbox] t=%llu ra=%x ret0=%u ret1=%u ret2=%u ret3=%u m=[%g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g] view@%x\n",
+                         static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()), ra, s_hist[0], s_hist[1], s_hist[2], s_hist[3],
+                         m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15], view);
+            uint32_t objm = 0;
+            std::memcpy(&objm, rdram + ((mtx + 0x90u) & 0x01FFFFFFu), 4);
+            float o[16];
+            std::memcpy(o, rdram + (objm & 0x01FFFFFFu), 64);
+            std::fprintf(stderr, "[bbox]   view=[%g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g] obj@%x=[%g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g]\n",
+                         v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], objm,
+                         o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], o[9], o[10], o[11], o[12], o[13], o[14], o[15]);
+        }
     }
 
     void installDemoHooks(PS2Runtime &runtime)
     {
+        if (std::getenv("PS2X_DOTHACK_OBJTRACE") && !g_origBBox)
+        {
+            g_origBBox = runtime.lookupFunction(0x0013E9E0u);
+            runtime.replaceFunction(0x0013E9E0u, &traceBBox);
+        }
+        if (std::getenv("PS2X_DOTHACK_OBJTRACE") && !g_origObjDraw)
+        {
+            g_origObjDraw = runtime.lookupFunction(0x0013F220u);
+            runtime.replaceFunction(0x0013F220u, &traceObjDraw);
+        }
         if (std::getenv("PS2X_DOTHACK_ANMTRACE"))
         {
+            g_origGetChunk = runtime.lookupFunction(0x00144580u);
+            runtime.replaceFunction(0x00144580u, &traceGetChunk);
             g_origSetAnmByName = runtime.lookupFunction(0x00151C60u);
             runtime.replaceFunction(0x00151C60u, &traceSetAnmByName);
         }
@@ -114,7 +206,7 @@ namespace
             for (int i = 0; i < n; ++i)
                 inst[i](runtime, addrs[i]);
         }
-        if (!std::getenv("PS2X_DOTHACK_AUTONEWGAME"))
+        if (!std::getenv("PS2X_DOTHACK_AUTONEWGAME") && !std::getenv("PS2X_DOTHACK_MENUTRACE"))
             return;
         g_origOpeningMain = runtime.lookupFunction(kOpeningMain);
         runtime.replaceFunction(kOpeningMain, &hookOpeningMain);

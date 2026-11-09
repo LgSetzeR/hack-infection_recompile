@@ -468,7 +468,8 @@ namespace ps2_stubs
         void fillPadStatus(uint8_t *data, const PadInputState &state, const PadPortState &portState)
         {
             std::memset(data, 0, 32);
-            data[1] = portState.analogMode ? kPadModeDualShock : kPadModeDigital;
+            // A DualShock 2 in pressure mode reports ID 0x79 (the .hack pad code re-enters press mode until it sees it).
+            data[1] = portState.analogMode ? (portState.pressureEnabled ? 0x79u : kPadModeDualShock) : kPadModeDigital;
             data[2] = static_cast<uint8_t>(state.buttons & 0xFFu);
             data[3] = static_cast<uint8_t>((state.buttons >> 8) & 0xFFu);
             data[4] = state.rx;
