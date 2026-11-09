@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "ps2recomp/elf_parser.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/recompiler_reporter.h"
@@ -2594,7 +2595,10 @@ namespace ps2recomp
         }
 
         // DWARF in retail ELFs is often partial.
-        ScanFunctionStartsFallback(this, m_extraFunctions);
+        // LOCAL PATCH (.hack): the heuristic scan runs out of memory on large images; ELFs that ship a full
+        // symbol table do not need it. PS2X_NO_FALLBACK_SCAN=1 skips it.
+        if (!std::getenv("PS2X_NO_FALLBACK_SCAN"))
+            ScanFunctionStartsFallback(this, m_extraFunctions);
 
         std::sort(m_extraFunctions.begin(), m_extraFunctions.end(),
                   [](const Function &a, const Function &b)
