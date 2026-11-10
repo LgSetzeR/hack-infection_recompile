@@ -539,7 +539,7 @@ namespace ps2_stubs
         // here and are offered again, before any new data, by the following demux calls.
         std::map<uint32_t, std::deque<MpegStreamCallbackEvent>> g_mpegPendingAudio;
         std::map<uint32_t, bool> g_mpegAudioInFlight;
-        constexpr size_t kMpegAudioBacklog = 24u; // waiting packets at which demuxing pauses
+        constexpr size_t kMpegAudioBacklog = 4096u; // at most this many audio packets wait (about 16 MB)
         uint32_t g_mpegAudioScratch = 0u;
         uint32_t g_mpegAudioScratchSize = 0u;
 
@@ -1666,7 +1666,8 @@ namespace ps2_stubs
                 return;
             }
 
-            if (!event.payload.empty())
+            static const bool s_audioCheck = std::getenv("PS2X_MPEG_AUDIO_CHECK") != nullptr;
+            if (s_audioCheck && !event.payload.empty())
             {
                 // Compare the guest bytes the callback will read with the demuxed packet (contiguous part only).
                 static uint64_t s_checked = 0, s_bad = 0, s_wrapped = 0;
@@ -1753,10 +1754,15 @@ namespace ps2_stubs
         // Called at the start of a demux call: offers the next audio packet and says whether demuxing must wait.
         bool audioBacklogFull(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t mpegAddr)
         {
+            // Demuxing never waits for audio: holding the video back starved the decoder, the game kept calling demux
+            // and the movie froze (seen at full speed on Windows). Waiting packets stay queued instead (bounded).
             pumpAudio(rdram, ctx, runtime, mpegAddr);
             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
             auto found = g_mpegPendingAudio.find(mpegAddr);
-            return found != g_mpegPendingAudio.end() && found->second.size() >= kMpegAudioBacklog;
+            if (found != g_mpegPendingAudio.end())
+                while (found->second.size() > kMpegAudioBacklog)
+                    found->second.pop_back();
+            return false;
         }
 
         constexpr uint32_t kMpegCbNodata = 1u;
