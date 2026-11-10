@@ -287,9 +287,9 @@ int main(int argc, char *argv[])
         // LOCAL PATCH: branded window title for this port.
         {
             const char *kind = std::getenv("PS2X_RENDERER");
-            windowTitle = std::string("Shinobi PC Port [") +
+            windowTitle = std::string(".hack//INFECTION PC Port [") +
                           (kind && std::strcmp(kind, "pcsx2") == 0 ? "PCSX2 GS" : kind && std::strcmp(kind, "vulkan") == 0 ? "paraLLEl-GS Vulkan" : "CPU renderer") +
-                          "] | by therealafsan";
+                          "]";
         }
 
         // settings.ini next to the ELF, before anything reads the PS2X_* variables it sets.

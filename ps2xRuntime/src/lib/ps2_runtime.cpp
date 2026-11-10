@@ -1079,7 +1079,7 @@ static void UpdateStatsTitle(uint64_t currentTick)
     }
     if (stats.empty())
         stats = "FPS " + std::to_string(static_cast<int>(s_lastSecondGameFps + 0.5));
-    std::snprintf(title, sizeof(title), "Shinobi (PS2 Recomp) [%s]%s | %s", rendererTag,
+    std::snprintf(title, sizeof(title), ".hack//INFECTION (PS2 Recomp) [%s]%s | %s", rendererTag,
                   s_scriptedPad ? " [SCRIPTED PAD - your controller is ignored]" : "", stats.c_str());
     SetWindowTitle(title);
     PerfWriteRow(seconds, currentTick, s_presents / seconds, static_cast<double>(games - s_lastGameFrames) / seconds, rendererTag);
