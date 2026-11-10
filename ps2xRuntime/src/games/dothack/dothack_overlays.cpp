@@ -66,7 +66,7 @@ namespace
     }
 
     // PS2X_DOTHACK_CALLTRACE=hex,hex,... (debug): count calls to overlay functions, printed every 120 calls of the first.
-    struct CallCount { uint32_t addr = 0; PS2Runtime::RecompiledFunction orig = nullptr; unsigned count = 0; };
+    struct CallCount { uint32_t addr = 0; PS2Runtime::RecompiledFunction orig = nullptr; unsigned count = 0; unsigned zero = 0; };
     CallCount g_callCounts[12];
     template <int I>
     void countCall(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -77,10 +77,14 @@ namespace
             std::fprintf(stderr, "[dothack] calls t=%llu:", static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()));
             for (const CallCount &c : g_callCounts)
                 if (c.addr)
-                    std::fprintf(stderr, " %x=%u", c.addr, c.count);
+                    std::fprintf(stderr, " %x=%u/%u", c.addr, c.count, c.zero);
             std::fprintf(stderr, "\n");
         }
+        const uint32_t ra = GPR_U32(ctx, 31);
         g_callCounts[I].orig(rdram, ctx, runtime);
+        // Second number: calls that returned 0 in v0 (e.g. a packet allocation that failed).
+        if (ctx->pc == ra && GPR_U32(ctx, 2) == 0u)
+            ++g_callCounts[I].zero;
     }
     template <int I>
     void installCount(PS2Runtime &runtime, uint32_t addr)
