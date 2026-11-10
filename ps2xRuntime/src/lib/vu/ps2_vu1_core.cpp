@@ -1953,6 +1953,8 @@ void VU1Interpreter::reportReservedInstruction(bool upper, uint32_t instruction)
 // LOCAL DEBUG: PS2X_VU1_RECORD=<dir> (+ _EVERY, _MAX, _SKIP) saves the complete starting state of a sample of runs as
 // <dir>/run_<n>.bin for the headless replay benchmark (ps2_vu1_bench.cpp). kind 0 = MSCAL (execute), 1 = MSCNT (resume,
 // only when no pipeline work is pending, so a fresh scheduler reproduces it). Use with PS2X_VU1_THREADS=0.
+extern std::atomic<long long> g_ps2CaptureTraceTick; // gs_frontend.cpp (F9 capture)
+
 void VU1Interpreter::recordRun(uint32_t kind, uint32_t startPC, uint32_t top, uint32_t itop, uint32_t maxCycles,
                                const uint8_t *vuCode, uint32_t codeSize, const uint8_t *vuData, uint32_t dataSize)
 {
@@ -1982,9 +1984,29 @@ void VU1Interpreter::recordRun(uint32_t kind, uint32_t startPC, uint32_t top, ui
         return;
     static uint64_t s_runCount[2] = {0, 0};
     static uint32_t s_saved = 0;
-    const uint64_t n = s_runCount[kind]++;
-    if (n < s_record.skip || ((n - s_record.skip) % s_record.every) != 0 || s_saved >= s_record.max)
-        return;
+    // PS2X_VU1_RECORD_ON_F9=<n>: record nothing until F9 is pressed, then the next <n> program starts (every run).
+    static const uint32_t s_onF9 = []() { const char *e = std::getenv("PS2X_VU1_RECORD_ON_F9"); return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u; }();
+    if (s_onF9 != 0u)
+    {
+        static long long s_armedFor = -1;
+        static uint32_t s_left = 0;
+        const long long tick = g_ps2CaptureTraceTick.load(std::memory_order_relaxed);
+        if (tick >= 0 && tick != s_armedFor)
+        {
+            s_armedFor = tick;
+            s_left = s_onF9;
+            std::fprintf(stderr, "[vu1-record] F9: saving the next %u VU1 runs to %s\n", s_onF9, s_record.dir.c_str());
+        }
+        if (kind != 0u || s_left == 0u)
+            return;
+        --s_left;
+    }
+    else
+    {
+        const uint64_t n = s_runCount[kind]++;
+        if (n < s_record.skip || ((n - s_record.skip) % s_record.every) != 0 || s_saved >= s_record.max)
+            return;
+    }
     const std::string path = s_record.dir + "/run_" + std::to_string(s_saved) + ".bin";
     if (std::FILE *file = std::fopen(path.c_str(), "wb"))
     {
