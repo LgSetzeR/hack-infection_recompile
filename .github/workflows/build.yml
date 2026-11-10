@@ -1,6 +1,7 @@
 name: build
 
-on: [push, pull_request]
+# Disabled for this port: the generated code and the PCSX2 sources are not in the repository, so CI cannot build it.
+on: [workflow_dispatch]
 
 jobs:
   linux-gcc-clang:
