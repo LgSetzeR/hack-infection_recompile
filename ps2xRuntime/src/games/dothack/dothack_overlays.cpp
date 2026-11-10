@@ -205,14 +205,20 @@ namespace
             g_origObjDraw = runtime.lookupFunction(0x0013F220u);
             runtime.replaceFunction(0x0013F220u, &traceObjDraw);
         }
-        if (std::getenv("PS2X_DOTHACK_ANMTRACE"))
+        static bool s_anmTraceInstalled = false;
+        if (!s_anmTraceInstalled && std::getenv("PS2X_DOTHACK_ANMTRACE") && (s_anmTraceInstalled = true))
         {
             g_origGetChunk = runtime.lookupFunction(0x00144580u);
             runtime.replaceFunction(0x00144580u, &traceGetChunk);
             g_origSetAnmByName = runtime.lookupFunction(0x00151C60u);
             runtime.replaceFunction(0x00151C60u, &traceSetAnmByName);
         }
-        if (const char *spec = std::getenv("PS2X_DOTHACK_CALLTRACE"))
+        // Installed once: DEMO.PRG loads more than once, and a second install would wrap the wrappers (endless recursion).
+        static bool s_callTraceInstalled = false;
+        const char *spec = s_callTraceInstalled ? nullptr : std::getenv("PS2X_DOTHACK_CALLTRACE");
+        if (spec)
+            s_callTraceInstalled = true;
+        if (spec)
         {
             uint32_t addrs[12] = {};
             int n = 0;
