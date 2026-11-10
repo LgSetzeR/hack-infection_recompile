@@ -144,9 +144,22 @@ namespace ps2x::iop::detail
             setV0(static_cast<uint32_t>(file->position));
             return true;
         }
-        case 31: // devctl-style status query used after a failed read: report no error
+        case 31: // devctl(name, cmd, arg, arglen, buf, buflen): SEWORDS asks "cdrom0:" for the error code (0x4320,
+                 // CDIOC_GETERROR) after every read; answer "no error" by zero-filling the output buffer.
+        {
+            const uint32_t sp = cpu.gpr[29];
+            const uint32_t buf = m_memory.read32(sp + 0x10u);
+            const uint32_t buflen = m_memory.read32(sp + 0x14u);
+            if (buf != 0u && buflen != 0u && buflen <= 256u)
+            {
+                for (uint32_t i = 0u; i < buflen; ++i)
+                    m_memory.write8(buf + i, 0u);
+            }
+            if (s_trace)
+                std::fprintf(stderr, "[iop:ioman] devctl cmd=%x buf=%08x len=%u\n", cpu.gpr[5], buf, buflen);
             setV0(0u);
             return true;
+        }
         case 20: // AddDrv
         {
             if (a0 == 0u || m_devices.size() >= kMaxDevices)
