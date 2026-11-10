@@ -241,7 +241,10 @@ namespace
         }
         if (!std::getenv("PS2X_DOTHACK_AUTONEWGAME") && !std::getenv("PS2X_DOTHACK_MENUTRACE"))
             return;
-        g_origOpeningMain = runtime.lookupFunction(kOpeningMain);
+        // DEMO.PRG loads again after the title: hook the fresh copy, never the hook itself.
+        PS2Runtime::RecompiledFunction current = runtime.lookupFunction(kOpeningMain);
+        if (current != &hookOpeningMain)
+            g_origOpeningMain = current;
         runtime.replaceFunction(kOpeningMain, &hookOpeningMain);
     }
 
