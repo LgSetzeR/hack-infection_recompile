@@ -19,6 +19,8 @@ extern "C"
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <functional>
+#include <map>
 #include <memory>
 
 #include "Syscalls/Helpers/State.h"
@@ -527,7 +529,19 @@ namespace ps2_stubs
             uint64_t pts = 0xFFFFFFFFFFFFFFFFull;
             uint64_t dts = 0xFFFFFFFFFFFFFFFFull;
             std::vector<MpegRegisteredCallback> callbacks;
+            std::vector<uint8_t> payload; // audio packets: the bytes as demuxed (re-delivered from these when refused)
+            bool retry = false;
         };
+
+        // LOCAL FIX: an audio callback that returns 0 (its buffer is full: the .hack movie player copies a packet only if
+        // all of it fits) refused the packet; libmpeg stops demuxing there and offers it again later. The HLE used to drop
+        // it, the byte stream lost a piece and the 16-bit samples went out of step (white noise). Refused packets wait
+        // here and are offered again, before any new data, by the following demux calls.
+        std::map<uint32_t, std::deque<MpegStreamCallbackEvent>> g_mpegPendingAudio;
+        std::map<uint32_t, bool> g_mpegAudioInFlight;
+        constexpr size_t kMpegAudioBacklog = 24u; // waiting packets at which demuxing pauses
+        uint32_t g_mpegAudioScratch = 0u;
+        uint32_t g_mpegAudioScratchSize = 0u;
 
         struct MpegStubState
         {
@@ -1374,6 +1388,8 @@ namespace ps2_stubs
                     const size_t payloadStart = pes.payloadOffset;
                     if (payloadStart < packetEnd && payloadStart < playback.pssGuestAddrs.size())
                     {
+                        static const bool s_audioCheck = std::getenv("PS2X_MPEG_AUDIO_CHECK") != nullptr;
+                        const size_t eventsBefore = callbackEvents.size();
                         queueStreamCallbackEvent(
                             mpegAddr,
                             kMpegStrPCM,
@@ -1390,6 +1406,10 @@ namespace ps2_stubs
                             callbackEvents,
                             pes.pts90k,
                             pes.dts90k);
+                        (void)s_audioCheck;
+                        for (size_t e = eventsBefore; e < callbackEvents.size(); ++e)
+                                callbackEvents[e].payload.assign(buffer.begin() + static_cast<std::ptrdiff_t>(payloadStart),
+                                                                 buffer.begin() + static_cast<std::ptrdiff_t>(packetEnd));
                     }
                 }
 
@@ -1496,6 +1516,21 @@ namespace ps2_stubs
                 playback.pssGuestAddrs.push_back(guestAddr + static_cast<uint32_t>(i));
             }
             processPssBuffer(mpegAddr, playback, callbackEvents);
+        }
+
+        // LOCAL FIX: libmpeg's demux only reports whole packets as consumed. The HLE copies everything it is given, so the
+        // start of a packet that continues in the next call used to be "consumed" too; the game then refilled that part of
+        // its ring with new CD data before the packet's callback ran, and the audio callback copied that (static in the
+        // .hack movies). Give the unfinished packet back so its bytes stay in the game's buffer until it is complete.
+        size_t holdBackPartialPacket(MpegPlaybackState &playback, size_t bufferedBefore, size_t copied)
+        {
+            const size_t pending = playback.pssBuffer.size();
+            if (bufferedBefore != 0u || pending == 0u || pending >= copied || playback.streamEnded)
+                return copied;
+            playback.pssBuffer.resize(playback.pssBuffer.size() - pending);
+            if (playback.pssGuestAddrs.size() >= pending)
+                playback.pssGuestAddrs.resize(playback.pssGuestAddrs.size() - pending);
+            return copied - pending;
         }
 
         size_t appendGuestBytes(uint32_t mpegAddr,
@@ -1612,7 +1647,8 @@ namespace ps2_stubs
                                          R5900Context *callerCtx,
                                          PS2Runtime *runtime,
                                          const MpegStreamCallbackEvent &event,
-                                         const MpegRegisteredCallback &callback)
+                                         const MpegRegisteredCallback &callback,
+                                         std::function<void(bool, R5900Context &)> after = {})
         {
             if (!rdram || !callerCtx || !runtime || callback.func == 0u || !runtime->hasFunction(callback.func))
             {
@@ -1630,6 +1666,23 @@ namespace ps2_stubs
                 return;
             }
 
+            if (!event.payload.empty())
+            {
+                // Compare the guest bytes the callback will read with the demuxed packet (contiguous part only).
+                static uint64_t s_checked = 0, s_bad = 0, s_wrapped = 0;
+                ++s_checked;
+                if (s_checked <= 12u)
+                    std::fprintf(stderr, "[mpeg-audio-check] event type=%u len=%u first=%02x%02x%02x%02x%02x%02x\n", event.streamType, event.len,
+                                 event.payload[0], event.payload[1], event.payload[2], event.payload[3], event.payload[4], event.payload[5]);
+                const uint8_t *guest = getConstMemPtr(rdram, event.dataAddr);
+                if (guest && std::memcmp(guest, event.payload.data(), event.payload.size()) != 0)
+                    ++s_bad;
+                if ((s_checked % 200u) == 0u)
+                    std::fprintf(stderr, "[mpeg-audio-check] packets %llu, guest bytes differ %llu\n",
+                                 static_cast<unsigned long long>(s_checked), static_cast<unsigned long long>(s_bad));
+                (void)s_wrapped;
+            }
+
             R5900Context callbackCtx = *callerCtx;
             SET_GPR_U32(&callbackCtx, 4, event.mpegAddr);
             SET_GPR_U32(&callbackCtx, 5, cbDataAddr);
@@ -1642,11 +1695,68 @@ namespace ps2_stubs
             GuestInvocation invocation{};
             invocation.kind = GuestInvocationKind::RpcCallback;
             invocation.context = callbackCtx;
-            invocation.onComplete = [runtime, cbDataAddr](const R5900Context &, R5900Context &)
+            invocation.onComplete = [runtime, cbDataAddr, after](const R5900Context &child, R5900Context &parent)
             {
                 runtime->guestFree(cbDataAddr);
+                if (after)
+                    after(static_cast<uint32_t>(PS2_EXTRACT_EPI32_0(child.r[2])) != 0u, parent);
             };
             runtime->eeScheduler().queueInvocation(std::move(invocation));
+        }
+
+        // Audio packets go to the game one at a time, in order (g_mpegPendingAudio): the next one only after the previous
+        // was accepted, and a refused one is offered again first.
+        void pumpAudio(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t mpegAddr)
+        {
+            MpegStreamCallbackEvent event;
+            {
+                std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+                auto found = g_mpegPendingAudio.find(mpegAddr);
+                if (found == g_mpegPendingAudio.end() || found->second.empty() || g_mpegAudioInFlight[mpegAddr])
+                    return;
+                event = std::move(found->second.front());
+                found->second.pop_front();
+                g_mpegAudioInFlight[mpegAddr] = true;
+            }
+            const uint32_t size = static_cast<uint32_t>(event.payload.size());
+            // The packet's own place in the game's ring when it still holds it; otherwise a copy in unused low RAM
+            // (0xC0000, the kernel's area on the console). The copy must lie below the ring: the .hack callback wraps any
+            // packet address past the ring's end back into the ring.
+            const uint8_t *original = getConstMemPtr(rdram, event.dataAddr);
+            if (!(original && std::memcmp(original, event.payload.data(), size) == 0))
+            {
+                uint8_t *dst = size <= 0x10000u ? getMemPtr(rdram, 0x000C0000u) : nullptr;
+                if (dst)
+                {
+                    std::memcpy(dst, event.payload.data(), size);
+                    event.dataAddr = 0x000C0000u;
+                }
+            }
+            const MpegRegisteredCallback callback = event.callbacks.empty() ? MpegRegisteredCallback{} : event.callbacks.front();
+            auto keep = std::make_shared<MpegStreamCallbackEvent>(event);
+            dispatchGuestStreamCallback(rdram, ctx, runtime, event, callback,
+                                        [rdram, runtime, mpegAddr, keep](bool accepted, R5900Context &parent)
+                                        {
+                                            {
+                                                std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+                                                g_mpegAudioInFlight[mpegAddr] = false;
+                                                if (!accepted)
+                                                {
+                                                    g_mpegPendingAudio[mpegAddr].push_front(*keep);
+                                                    return;
+                                                }
+                                            }
+                                            pumpAudio(rdram, &parent, runtime, mpegAddr);
+                                        });
+        }
+
+        // Called at the start of a demux call: offers the next audio packet and says whether demuxing must wait.
+        bool audioBacklogFull(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t mpegAddr)
+        {
+            pumpAudio(rdram, ctx, runtime, mpegAddr);
+            std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+            auto found = g_mpegPendingAudio.find(mpegAddr);
+            return found != g_mpegPendingAudio.end() && found->second.size() >= kMpegAudioBacklog;
         }
 
         constexpr uint32_t kMpegCbNodata = 1u;
@@ -1752,13 +1862,28 @@ namespace ps2_stubs
                 return;
             }
 
+            std::vector<uint32_t> audioMpegs;
             for (const MpegStreamCallbackEvent &event : events)
             {
                 for (const MpegRegisteredCallback &callback : event.callbacks)
                 {
+                    if (!event.payload.empty())
+                    {
+                        MpegStreamCallbackEvent queued = event;
+                        queued.callbacks.assign(1u, callback);
+                        {
+                            std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+                            g_mpegPendingAudio[event.mpegAddr].push_back(std::move(queued));
+                        }
+                        if (std::find(audioMpegs.begin(), audioMpegs.end(), event.mpegAddr) == audioMpegs.end())
+                            audioMpegs.push_back(event.mpegAddr);
+                        continue;
+                    }
                     dispatchGuestStreamCallback(rdram, ctx, runtime, event, callback);
                 }
             }
+            for (const uint32_t mpegAddr : audioMpegs)
+                pumpAudio(rdram, ctx, runtime, mpegAddr);
         }
 
         void dispatchStreamCallbacksUnlocked(uint8_t *rdram,
@@ -1891,6 +2016,8 @@ namespace ps2_stubs
             g_mpeg_stub_state.isEndTraceCount = 0u;
             g_mpeg_stub_state.callbacksByMpeg.clear();
             g_mpeg_stub_state.playbackByMpeg.clear();
+            g_mpegPendingAudio.clear();
+            g_mpegAudioInFlight.clear();
         }
     }
 
@@ -2228,6 +2355,8 @@ namespace ps2_stubs
             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
             g_mpeg_stub_state.callbacksByMpeg.erase(mpegAddr);
             g_mpeg_stub_state.playbackByMpeg.erase(mpegAddr);
+            g_mpegPendingAudio.erase(mpegAddr);
+            g_mpegAudioInFlight.erase(mpegAddr);
             const auto it = g_mpeg_stub_state.scratchByMpeg.find(mpegAddr);
             if (it != g_mpeg_stub_state.scratchByMpeg.end())
             {
@@ -2245,6 +2374,11 @@ namespace ps2_stubs
     {
         traceMpegCall("sceMpegDemuxPss", ctx, runtime);
         const uint32_t mpegAddr = getRegU32(ctx, 4);
+        if (audioBacklogFull(rdram, ctx, runtime, mpegAddr))
+        {
+            setReturnS32(ctx, 0);
+            return;
+        }
         const uint32_t dataAddr = getRegU32(ctx, 5);
         const uint32_t byteCount = getRegU32(ctx, 6);
 
@@ -2263,7 +2397,9 @@ namespace ps2_stubs
             backpressured = mpegDemuxBackpressured(playback);
             if (!backpressured)
             {
+                const size_t bufferedBefore = playback.pssBuffer.size();
                 consumed = appendGuestBytes(mpegAddr, playback, rdram, dataAddr, byteCount, callbackEvents);
+                consumed = holdBackPartialPacket(playback, bufferedBefore, consumed);
                 recordCdStreamBytesDemuxedUnlocked(consumed, completedMpegIds, eofChanged);
             }
             decodedCount = playback.decodedFrames.size();
@@ -2329,6 +2465,11 @@ namespace ps2_stubs
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         const uint32_t dataAddr = getRegU32(ctx, 5);
         const uint32_t availableBytes = getRegU32(ctx, 6);
+        if (audioBacklogFull(rdram, ctx, runtime, mpegAddr))
+        {
+            setReturnS32(ctx, 0);
+            return;
+        }
         const uint32_t ringBaseAddr = getRegU32(ctx, 7);
         const uint32_t ringSize = readAbiArg4(rdram, ctx);
 
@@ -2347,6 +2488,7 @@ namespace ps2_stubs
             backpressured = mpegDemuxBackpressured(playback);
             if (!backpressured)
             {
+                const size_t bufferedBefore = playback.pssBuffer.size();
                 consumed = appendGuestRingBytes(
                     mpegAddr,
                     playback,
@@ -2356,6 +2498,7 @@ namespace ps2_stubs
                     ringBaseAddr,
                     ringSize,
                     callbackEvents);
+                consumed = holdBackPartialPacket(playback, bufferedBefore, consumed);
                 recordCdStreamBytesDemuxedUnlocked(consumed, completedMpegIds, eofChanged);
             }
             decodedCount = playback.decodedFrames.size();

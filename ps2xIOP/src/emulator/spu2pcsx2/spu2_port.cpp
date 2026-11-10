@@ -429,6 +429,18 @@ namespace ps2x::iop::spu2pcsx2
 		}
 	}
 
+	uint32_t autoDmaReadAddress(int core)
+	{
+		const V_Core& c = Cores[core & 1];
+		if (!c.AdmaInProgress || c.DMAPtr == nullptr)
+			return 0u;
+		const u8* const base = iopPhysMem(0);
+		const u8* const at = reinterpret_cast<const u8*>(c.DMAPtr + c.InputDataProgress);
+		if (at < base)
+			return 0u;
+		return static_cast<uint32_t>(at - base);
+	}
+
 	void advanceTo(uint64_t cycle)
 	{
 		setCycle(cycle);

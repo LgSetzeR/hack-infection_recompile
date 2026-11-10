@@ -170,8 +170,31 @@ namespace
         }
     }
 
+    // PS2X_DOTHACK_PCMDUMP=<file> (debug): saves the PCM blocks the movie player sends to the IOP (sewordCmd2 0x220).
+    PS2Runtime::RecompiledFunction g_origSewordCmd2 = nullptr;
+    void traceSewordCmd2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static FILE *s_out = []() -> FILE * { const char *p = std::getenv("PS2X_DOTHACK_PCMDUMP"); return p ? std::fopen(p, "wb") : nullptr; }();
+        if (s_out)
+        {
+            const uint32_t src = GPR_U32(ctx, 4), size = GPR_U32(ctx, 6);
+            std::fprintf(stderr, "[pcm] TransToIOP ee=%x iop=%x size=%x wait=%u\n", src, GPR_U32(ctx, 5), size, GPR_U32(ctx, 7));
+            if (size <= 0x10000u)
+            {
+                std::fwrite(rdram + (src & 0x01FFFFFFu), 1, size, s_out);
+                std::fflush(s_out);
+            }
+        }
+        g_origSewordCmd2(rdram, ctx, runtime);
+    }
+
     void installDemoHooks(PS2Runtime &runtime)
     {
+        if (std::getenv("PS2X_DOTHACK_PCMDUMP") && !g_origSewordCmd2)
+        {
+            g_origSewordCmd2 = runtime.lookupFunction(0x00183E00u);
+            runtime.replaceFunction(0x00183E00u, &traceSewordCmd2);
+        }
         if (std::getenv("PS2X_DOTHACK_OBJTRACE") && !g_origBBox)
         {
             g_origBBox = runtime.lookupFunction(0x0013E9E0u);
@@ -467,6 +490,11 @@ namespace
         g_ps2GuestHeapEndOverride = 0x01FF8000u;
         g_ps2EeSuspendNoNest = true;
         g_ps2EeNoTimeSlice = true;
+        if (std::getenv("PS2X_DOTHACK_PCMDUMP") && !g_origSewordCmd2)
+        {
+            g_origSewordCmd2 = runtime.lookupFunction(0x00122878u);
+            runtime.replaceFunction(0x00122878u, &traceSewordCmd2);
+        }
     }
 }
 

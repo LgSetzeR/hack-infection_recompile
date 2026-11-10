@@ -23,6 +23,10 @@ namespace ps2x::iop::spu2pcsx2
     [[nodiscard]] uint16_t read16(uint32_t phys, uint64_t cycle);
     // CHCR of channel 4 (core 0) or 7 (core 1) written with the start bit: run the transfer as PCSX2's IOP DMA does.
     void dmaStart(int core, uint32_t madr, uint32_t bcr, uint32_t chcr, uint64_t cycle);
+    // LOCAL PATCH: while a core streams (AutoDMA), the IOP address it reads next, or 0. PCSX2 leaves the DMA
+    // channel's MADR at the start of the transfer until it ends; on the hardware MADR moves as the SPU2 reads,
+    // and sound drivers (libsd sceSdBlockTransStatus) report that position to the EE.
+    [[nodiscard]] uint32_t autoDmaReadAddress(int core);
 
     // Mix up to `cycle` (PCSX2's TimeUpdate).
     void advanceTo(uint64_t cycle);

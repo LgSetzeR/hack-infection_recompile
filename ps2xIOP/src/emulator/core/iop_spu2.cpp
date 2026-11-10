@@ -704,6 +704,8 @@ namespace ps2x::iop::detail
         return s_wanted;
     }
 
+    static uint8_t *g_spu2DebugIopRam = nullptr; // LOCAL DEBUG: IOP RAM for PS2X_SPU2_DMA_DUMP
+
     void Spu2::attachPcsx2(uint8_t *iopRam, uint32_t *const dma4[4], uint32_t *const dma7[4], const uint64_t *cycle)
     {
         m_pcsx2 = pcsx2Wanted();
@@ -714,6 +716,7 @@ namespace ps2x::iop::detail
         hooks.user = this;
         hooks.raiseIrq = [](void *user, int irq) { static_cast<Spu2 *>(user)->m_pendingIrqs.push_back(irq); };
         hooks.output = [](void *user, int16_t left, int16_t right) { static_cast<Spu2 *>(user)->onPcsx2Sample(left, right); };
+        g_spu2DebugIopRam = iopRam;
         spu2pcsx2::bind(iopRam, dma4, dma7, hooks);
         spu2pcsx2::reset(cycleNow());
     }
@@ -777,8 +780,27 @@ namespace ps2x::iop::detail
                      static_cast<unsigned long long>(stats.outputJumps[1]));
     }
 
+    uint32_t Spu2::pcsx2AutoDmaReadAddress(uint32_t core) const
+    {
+        return m_pcsx2 ? spu2pcsx2::autoDmaReadAddress(static_cast<int>(core)) : 0u;
+    }
+
     void Spu2::pcsx2DmaStart(uint32_t core, uint32_t madr, uint32_t bcr, uint32_t chcr)
     {
+        static const bool s_dmaTrace = std::getenv("PS2X_SPU2_DMA_TRACE") != nullptr;
+        static unsigned s_dmaCount = 0;
+        if (s_dmaTrace && s_dmaCount++ < 4000u)
+        {
+            std::fprintf(stderr, "[spu2-dma] core%u madr=%06x bcr=%08x chcr=%08x\n", core, madr, bcr, chcr);
+            // PS2X_SPU2_DMA_DUMP=<file>: the bytes of every core-0 transfer (streamed PCM), for offline analysis.
+            static FILE *s_dump = []() -> FILE * { const char *p = std::getenv("PS2X_SPU2_DMA_DUMP"); return p ? std::fopen(p, "wb") : nullptr; }();
+            const uint32_t bytes = (bcr >> 16) * (bcr & 0xFFFFu) * 4u;
+            if (s_dump && core == 0u && g_spu2DebugIopRam && bytes <= 0x10000u && madr + bytes <= 0x200000u)
+            {
+                std::fwrite(g_spu2DebugIopRam + madr, 1, bytes, s_dump);
+                std::fflush(s_dump);
+            }
+        }
         spu2pcsx2::dmaStart(static_cast<int>(core), madr, bcr, chcr, cycleNow());
     }
 

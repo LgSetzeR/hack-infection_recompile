@@ -52,6 +52,7 @@ namespace ps2x::iop::detail
         [[nodiscard]] static bool pcsx2Wanted();
         void attachPcsx2(uint8_t *iopRam, uint32_t *const dma4[4], uint32_t *const dma7[4], const uint64_t *cycle);
         [[nodiscard]] bool pcsx2() const noexcept { return m_pcsx2; }
+        [[nodiscard]] uint32_t pcsx2AutoDmaReadAddress(uint32_t core) const;
         void pcsx2DmaStart(uint32_t core, uint32_t madr, uint32_t bcr, uint32_t chcr);
         [[nodiscard]] bool hasPendingIrqs() const noexcept { return !m_pendingIrqs.empty(); }
         [[nodiscard]] std::vector<int> takePendingIrqs()

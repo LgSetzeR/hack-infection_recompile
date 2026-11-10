@@ -280,7 +280,14 @@ namespace ps2x::iop::detail
     {
         if ((address == kDmaSpu0Chcr - 8u || address == kDmaSpu1Chcr - 8u) && m_cycleCounter)
         {
-            const SpuAutoDma &dma = m_spuAutoDma[address == kDmaSpu1Chcr - 8u ? 1u : 0u];
+            const uint32_t core = address == kDmaSpu1Chcr - 8u ? 1u : 0u;
+            static const bool s_staticMadr = std::getenv("PS2X_SPU2_STATIC_MADR") != nullptr;
+            if (m_spu2.pcsx2() && !s_staticMadr)
+            {
+                if (const uint32_t at = m_spu2.pcsx2AutoDmaReadAddress(core); at != 0u)
+                    return at;
+            }
+            const SpuAutoDma &dma = m_spuAutoDma[core];
             if (dma.active)
             {
                 const uint64_t consumed = std::min<uint64_t>(dma.bytes, (*m_cycleCounter - dma.startCycle) / 768u * 4u);
