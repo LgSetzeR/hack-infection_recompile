@@ -154,6 +154,8 @@ namespace ps2x::iop::detail
             {
                 for (uint32_t i = 0u; i < buflen; ++i)
                     m_memory.write8(buf + i, 0u);
+                if (cpu.gpr[5] == 0x4325u && buflen >= 4u) // CDIOC_DISKRDY: SCECdComplete (drive ready)
+                    m_memory.write32(buf, 2u);
             }
             if (s_trace)
                 std::fprintf(stderr, "[iop:ioman] devctl cmd=%x buf=%08x len=%u\n", cpu.gpr[5], buf, buflen);
