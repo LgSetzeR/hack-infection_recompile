@@ -53,9 +53,10 @@ function Build($bdir, $extra, $label) {
   return (Get-ChildItem $bdir -Recurse -Filter ps2EntryRunner.exe -ErrorAction SilentlyContinue | Select-Object -First 1)
 }
 $exe = $null
-if (Test-Path $clang) {
+# MSVC primeiro: e o compilador testado para este port (o Clang fica como alternativa).
+$exe = Build "$port\build" '' 'MSVC'
+if (-not $exe -and (Test-Path $clang)) {
+  Log 'MSVC falhou; tentando com Clang...'
   $exe = Build "$port\build-clang" "-DCMAKE_C_COMPILER=`"$clang`" -DCMAKE_CXX_COMPILER=`"$clang`"" 'Clang'
-  if (-not $exe) { Log 'Clang falhou; tentando com MSVC...' }
 }
-if (-not $exe) { $exe = Build "$port\build" '' 'MSVC' }
 if ($exe) { Log "SUCESSO: $($exe.FullName)" } else { Log 'FALHOU: veja build.log' }

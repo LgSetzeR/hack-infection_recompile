@@ -3,4 +3,7 @@
 // link working and yield to the real ones when present.
 #if !defined(_MSC_VER)
 __attribute__((weak)) unsigned long long g_admaBlocks[2][2], g_admaStale[2][2], g_admaZero[2][2], g_inputJumps[2][2];
+#else
+// MSVC has no weak symbols; unmodified PCSX2 sources never define these, so define them here.
+unsigned long long g_admaBlocks[2][2], g_admaStale[2][2], g_admaZero[2][2], g_inputJumps[2][2];
 #endif

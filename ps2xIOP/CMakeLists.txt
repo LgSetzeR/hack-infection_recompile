@@ -62,6 +62,9 @@ target_compile_features(ps2x_spu2_pcsx2 PUBLIC cxx_std_20)
 # but spu2_port.cpp calls them from another translation unit.
 if(NOT MSVC)
     target_compile_options(ps2x_spu2_pcsx2 PRIVATE -fkeep-inline-functions)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # clang-cl: PCSX2's GSVector shim uses SSSE3/SSE4.1 intrinsics.
+    target_compile_options(ps2x_spu2_pcsx2 PRIVATE /clang:-msse4.1)
 endif()
 target_include_directories(ps2x_spu2_pcsx2 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/emulator/spu2pcsx2/shim
