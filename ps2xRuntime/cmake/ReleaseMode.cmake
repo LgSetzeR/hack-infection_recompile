@@ -23,7 +23,8 @@ function(EnableFastReleaseMode TargetName)
                 /DNDEBUG
                 /arch:AVX2 # Advanced Vector Extensions 2
                 /GS- # Disable Buffer Security Check (faster)
-                /Qspectre- # Disable Spectre mitigations (faster)
+                # MSVC only: clang-cl has no /Qspectre- (it takes the text for a file name and the compile fails).
+                $<$<CXX_COMPILER_ID:MSVC>:/Qspectre-> # Disable Spectre mitigations (faster)
             >
         )
 
