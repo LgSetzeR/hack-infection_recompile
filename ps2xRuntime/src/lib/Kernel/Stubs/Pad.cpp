@@ -340,10 +340,23 @@ namespace ps2_stubs
             // D-Pad: arrows, Square/Cross/Circle/Triangle: Z/X/C/V
             // L1/R1: Q/E, L2/R2: 1/3, Start/Select: Enter/RightShift
             // L3/R3: LeftCtrl/RightCtrl, Analog left: WASD
-            setButton(state, kPadBtnUp, IsKeyDown(KEY_UP));
-            setButton(state, kPadBtnDown, IsKeyDown(KEY_DOWN));
-            setButton(state, kPadBtnLeft, IsKeyDown(KEY_LEFT));
-            setButton(state, kPadBtnRight, IsKeyDown(KEY_RIGHT));
+            // PS2X_KEYS_ARROWS_CAMERA=1: the arrow keys are the right stick (camera: up/down zoom, left/right turn) and
+            // W A S D is the D-pad as well as the left stick (menus and movement on the same keys).
+            static const bool s_arrowsCamera = []() { const char *e = std::getenv("PS2X_KEYS_ARROWS_CAMERA"); return e && e[0] == '1'; }();
+            if (s_arrowsCamera)
+            {
+                setButton(state, kPadBtnUp, IsKeyDown(KEY_W));
+                setButton(state, kPadBtnDown, IsKeyDown(KEY_S));
+                setButton(state, kPadBtnLeft, IsKeyDown(KEY_A));
+                setButton(state, kPadBtnRight, IsKeyDown(KEY_D));
+            }
+            else
+            {
+                setButton(state, kPadBtnUp, IsKeyDown(KEY_UP));
+                setButton(state, kPadBtnDown, IsKeyDown(KEY_DOWN));
+                setButton(state, kPadBtnLeft, IsKeyDown(KEY_LEFT));
+                setButton(state, kPadBtnRight, IsKeyDown(KEY_RIGHT));
+            }
 
             setButton(state, kPadBtnSquare, IsKeyDown(KEY_Z));
             setButton(state, kPadBtnCross, IsKeyDown(KEY_X));
@@ -395,6 +408,17 @@ namespace ps2_stubs
                 cy += 1.0f;
             if (IsKeyDown(KEY_I))
                 cy -= 1.0f;
+            if (s_arrowsCamera)
+            {
+                if (IsKeyDown(KEY_RIGHT))
+                    cx += 1.0f;
+                if (IsKeyDown(KEY_LEFT))
+                    cx -= 1.0f;
+                if (IsKeyDown(KEY_DOWN))
+                    cy += 1.0f;
+                if (IsKeyDown(KEY_UP))
+                    cy -= 1.0f;
+            }
             if (g_ps2MouseLookActive.load(std::memory_order_relaxed))
             {
                 cx += g_ps2MouseStickX.load(std::memory_order_relaxed);

@@ -52,6 +52,21 @@ function Build($bdir, $extra, $label) {
   cmd /c "`"$vcvars`" >nul && cmake --build `"$bdir`" --target ps2EntryRunner -j $jobs" 2>&1 | ForEach-Object { Write-Host $_; "$_" | Out-File $log -Append -Encoding utf8 }
   return (Get-ChildItem $bdir -Recurse -Filter ps2EntryRunner.exe -ErrorAction SilentlyContinue | Select-Object -First 1)
 }
+# GPU (Vulkan, paraLLEl-GS): 1C_COMPILAR_GPU.bat compila so esta versao, em build-gpu, com o Clang.
+if ($env:PS2X_BUILD_GPU -eq '1') {
+  $pgs = "$port\third_party\parallel-gs"
+  if (-not (Test-Path "$pgs\Granite\third_party\volk\volk.c")) {
+    Log 'Baixando o paraLLEl-GS (desenho pela GPU em Vulkan; so na 1a vez)...'
+    git config --global core.longpaths true
+    if (Test-Path $pgs) { Remove-Item $pgs -Recurse -Force }
+    cmd /c "git clone --recursive --depth 1 --shallow-submodules https://github.com/Arntzen-Software/parallel-gs `"$pgs`"" 2>&1 | Out-File $log -Append -Encoding utf8
+  }
+  if (-not (Test-Path "$pgs\Granite\third_party\volk\volk.c")) { Log 'GPU FALHOU: nao consegui baixar o paraLLEl-GS (veja build.log)'; exit 1 }
+  $g = Build "$port\build-gpu" "-DCMAKE_C_COMPILER=`"$clang`" -DCMAKE_CXX_COMPILER=`"$clang`" -DPS2X_PGS_DIR=`"$pgs`"" 'GPU/Clang'
+  $g = Get-ChildItem "$port\build-gpu" -Recurse -Filter ps2EntryRunner.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($g) { Log "GPU OK: $($g.FullName)" } else { Log 'GPU FALHOU: veja build.log' }
+  exit 0
+}
 $exe = $null
 # MSVC primeiro: e o compilador testado para este port (o Clang fica como alternativa).
 $exe = Build "$port\build" '' 'MSVC'

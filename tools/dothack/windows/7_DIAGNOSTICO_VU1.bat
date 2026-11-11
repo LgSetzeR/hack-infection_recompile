@@ -7,6 +7,7 @@ for /r "%~dp0build-clang" %%f in (ps2EntryRunner.exe) do if exist "%%f" set EXE=
 if not defined EXE (echo Executavel nao encontrado. Rode 1_INSTALAR_E_COMPILAR.bat primeiro. & pause & exit /b 1)
 if not exist "%~dp0captures\vu1rec" mkdir "%~dp0captures\vu1rec"
 set PS2X_FPS_TRACE=1
+set PS2X_KEYS_ARROWS_CAMERA=1
 set PS2X_GS_STATS=1
 set PS2X_VU1_THREADS=0
 set PS2X_VU1_RECORD=captures/vu1rec
