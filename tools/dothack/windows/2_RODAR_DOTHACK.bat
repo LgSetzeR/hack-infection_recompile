@@ -7,5 +7,4 @@ if not defined EXE (echo Executavel nao encontrado. Rode 1_INSTALAR_E_COMPILAR.b
 set PS2X_FPS_TRACE=1
 set PS2X_VU1_STATS=1
 set PS2X_GS_STATS=1
-set PS2X_IOP_IOMAN_TRACE=1
 "%EXE%" "%~dp0iso\SLUS_202.67" > "%~dp0run.log" 2>&1
