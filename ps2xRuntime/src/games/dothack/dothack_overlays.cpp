@@ -294,6 +294,32 @@ namespace
         selectOverlay(*runtime, static_cast<int>(kind), name);
     }
 
+    // The overlay loader runs the new overlay's static constructors through __initialize_cpp_rts right after loading it.
+    // hookMwBload selects the overlay after mwBload returns, but mwBload blocks on the disc: when its thread is
+    // switched out in there, the call returns to the hook early (nothing loaded yet) and the thread later resumes inside
+    // mwBload without passing through the hook again. The overlay then stayed unregistered and its first constructor was
+    // a jump to nowhere (black screen after New Game or after the name entry, depending on timing). Checking again here,
+    // before any overlay code runs, does not depend on how mwBload returned.
+    constexpr uint32_t kInitializeCppRts = 0x0010BD50u;
+    PS2Runtime::RecompiledFunction g_origInitializeCppRts = nullptr;
+
+    void hookInitializeCppRts(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint8_t *hdr = rdram + kOverlayBase;
+        const uint32_t table = GPR_U32(ctx, 4);
+        if (table >= kOverlayBase && table < kOverlayEnd && std::memcmp(hdr, "MWo3", 4) == 0)
+        {
+            uint32_t kind = 0, load = 0;
+            std::memcpy(&kind, hdr + 4, 4);
+            std::memcpy(&load, hdr + 8, 4);
+            char name[33] = {};
+            std::memcpy(name, hdr + 0x20, 32);
+            if (load == kOverlayBase)
+                selectOverlay(*runtime, static_cast<int>(kind), name);
+        }
+        g_origInitializeCppRts(rdram, ctx, runtime);
+    }
+
     // sceDevctl goes to the IOP's FILEIO through SIF RPC and waits on a semaphore that _sceFs_Rcv_Intr signals; the
     // runtime handles the rest of the EE file API on the host (sceOpen/sceRead/...), so that interrupt never comes.
     // mwBload only uses it to set the drive's read mode: report success and clear the output buffer.
@@ -497,6 +523,9 @@ namespace
         g_originalWakeupThread = runtime.lookupFunction(kWakeupThread);
         runtime.replaceFunction(kWakeupThread, &hookWakeupThread);
         runtime.replaceFunction(kMwBload, &hookMwBload);
+        g_origInitializeCppRts = runtime.lookupFunction(kInitializeCppRts);
+        if (g_origInitializeCppRts)
+            runtime.replaceFunction(kInitializeCppRts, &hookInitializeCppRts);
         runtime.replaceFunction(kSceDevctl, &hookSceDevctl);
         // ccHeap::InitFirst mallocs one ~25 MB pool from the end of the program; the runtime heap must reach the
         // bottom of the main thread's stack (32 KB at the top of RAM) like the kernel's.
