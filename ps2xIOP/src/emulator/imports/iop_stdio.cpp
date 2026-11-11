@@ -35,6 +35,8 @@ namespace ps2x::iop::detail
         {
             const std::string text = formatGuestString(m_memory, cpu, a0, 5);
             m_host.log(LogLevel::Info, "[IOP printf] " + text);
+            if (text.find("Trans Error") != std::string::npos || text.find("TransError") != std::string::npos)
+                m_memory.dumpSpuTransferState();
             setV0(static_cast<uint32_t>(text.size()));
             return true;
         }

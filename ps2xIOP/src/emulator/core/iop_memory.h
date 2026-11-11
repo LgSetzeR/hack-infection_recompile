@@ -155,6 +155,10 @@ namespace ps2x::iop::detail
     private:
         [[nodiscard]] uint8_t read8Slow(uint32_t address) const;
         [[nodiscard]] uint16_t read16Slow(uint32_t address) const;
+        void noteSpuWrite(uint32_t phys, uint16_t value);
+    public:
+        void dumpSpuTransferState();
+    private:
         [[nodiscard]] uint32_t read32Slow(uint32_t address) const;
         void write8Slow(uint32_t address, uint8_t value);
         void write16Slow(uint32_t address, uint16_t value);

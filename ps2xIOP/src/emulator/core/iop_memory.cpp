@@ -6,6 +6,34 @@
 #include <cstdlib>
 #include <cstring>
 
+
+// LOCAL DEBUG: the last SPU2 transfer events (ATTR/ADMAS writes, DMA4/7 starts and completions). The sound driver's
+// "VoisTrans Error" (sceSdVoiceTrans refusing because the core still looks busy) prints them with the state at that moment.
+#include <cstdarg>
+#include <mutex>
+namespace
+{
+    std::mutex g_spuNoteMutex;
+    char g_spuNotes[96][160];
+    unsigned g_spuNoteNext = 0;
+}
+void ps2xIopSpuNote(const char *fmt, ...)
+{
+    std::lock_guard<std::mutex> lock(g_spuNoteMutex);
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(g_spuNotes[g_spuNoteNext % 96u], sizeof(g_spuNotes[0]), fmt, args);
+    va_end(args);
+    ++g_spuNoteNext;
+}
+static void ps2xIopSpuNotesDump()
+{
+    std::lock_guard<std::mutex> lock(g_spuNoteMutex);
+    const unsigned count = g_spuNoteNext < 96u ? g_spuNoteNext : 96u;
+    for (unsigned i = g_spuNoteNext - count; i < g_spuNoteNext; ++i)
+        std::fprintf(stderr, "[spu-note] %s\n", g_spuNotes[i % 96u]);
+}
+
 namespace ps2x::iop::detail
 {
     namespace
@@ -147,6 +175,7 @@ namespace ps2x::iop::detail
             if (m_cycleCounter)
                 m_spu2.advanceTo(*m_cycleCounter);
             m_spu2.write16(phys, value);
+            noteSpuWrite(phys, value);
         }
     }
 
@@ -173,6 +202,8 @@ namespace ps2x::iop::detail
                     m_spu2.advanceTo(*m_cycleCounter);
                 m_spu2.write16(phys, static_cast<uint16_t>(value));
                 m_spu2.write16(phys + 2u, static_cast<uint16_t>(value >> 16u));
+                noteSpuWrite(phys, static_cast<uint16_t>(value));
+                noteSpuWrite(phys + 2u, static_cast<uint16_t>(value >> 16u));
             }
             return;
         }
@@ -339,6 +370,8 @@ namespace ps2x::iop::detail
             // as the core reads, which is what the sound driver polls.
             const uint32_t madr = m_hardware[address - 8u];
             const uint32_t bcr = m_hardware[address - 4u];
+            ps2xIopSpuNote("c=%llu dma%c start madr=%06x bcr=%08x chcr=%08x", m_cycleCounter ? static_cast<unsigned long long>(*m_cycleCounter) : 0ull,
+                           secondCore ? '7' : '4', madr, bcr, value);
             m_spu2.pcsx2DmaStart(secondCore ? 1u : 0u, madr, bcr, value);
             return;
         }
@@ -489,5 +522,27 @@ namespace ps2x::iop::detail
             result.push_back(ch);
         }
         return result;
+    }
+
+    void IopMemory::noteSpuWrite(uint32_t phys, uint16_t value)
+    {
+        const uint32_t reg = phys & 0x3FFu;
+        if (phys >= 0x1F900760u || (reg != 0x19Au && reg != 0x1B0u))
+            return;
+        ps2xIopSpuNote("c=%llu core%u %s=%04x", m_cycleCounter ? static_cast<unsigned long long>(*m_cycleCounter) : 0ull,
+                       (phys >> 10) & 1u, reg == 0x19Au ? "ATTR" : "ADMAS", value);
+    }
+
+    void IopMemory::dumpSpuTransferState()
+    {
+        ps2xIopSpuNotesDump();
+        uint16_t attr0 = 0, attr1 = 0, admas0 = 0, admas1 = 0;
+        (void)m_spu2.read16(0x1F90019Au, attr0);
+        (void)m_spu2.read16(0x1F90059Au, attr1);
+        (void)m_spu2.read16(0x1F9001B0u, admas0);
+        (void)m_spu2.read16(0x1F9005B0u, admas1);
+        std::fprintf(stderr, "[spu-note] now c=%llu: core0 ATTR=%04x ADMAS=%04x DMA4 CHCR=%08x | core1 ATTR=%04x ADMAS=%04x DMA7 CHCR=%08x\n",
+                     m_cycleCounter ? static_cast<unsigned long long>(*m_cycleCounter) : 0ull, attr0, admas0,
+                     readHardware32(kDmaSpu0Chcr), attr1, admas1, readHardware32(kDmaSpu1Chcr));
     }
 }

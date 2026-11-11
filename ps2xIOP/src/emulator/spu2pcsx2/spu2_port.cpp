@@ -307,8 +307,10 @@ void SPU2write(u32 rmem, u16 value)
 
 // ------------------------------------------------------------------ PCSX2 IOP glue (IopDma.cpp, IopHw)
 
+void ps2xIopSpuNote(const char *fmt, ...);
 void spu2DMA4Irq()
 {
+	ps2xIopSpuNote("c=%llu dma4 done (chcr %08x)", (unsigned long long)psxRegs.cycle, (unsigned)HW_DMA4_CHCR);
 	SPU2interruptDMA4();
 	if (HW_DMA4_CHCR & 0x01000000)
 	{
@@ -320,6 +322,7 @@ void spu2DMA4Irq()
 
 void spu2DMA7Irq()
 {
+	ps2xIopSpuNote("c=%llu dma7 done (chcr %08x)", (unsigned long long)psxRegs.cycle, (unsigned)HW_DMA7_CHCR);
 	SPU2interruptDMA7();
 	if (HW_DMA7_CHCR & 0x01000000)
 	{
