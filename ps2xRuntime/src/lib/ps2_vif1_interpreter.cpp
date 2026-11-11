@@ -2,6 +2,7 @@
 #include "runtime/ps2_memory.h"
 #include <algorithm>
 #include <atomic>
+extern std::atomic<long long> g_ps2CaptureTraceTick; // gs_frontend.cpp (F9 capture)
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -600,6 +601,41 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                         if (opCount[i] != 0u)
                             std::fprintf(stderr, " op%02x=%llu", i, static_cast<unsigned long long>(opCount[i]));
                     std::fprintf(stderr, "\n");
+                }
+            }
+        }
+
+        // LOCAL DEBUG (PS2X_VIF1_F9=<n>): after F9, log the next <n> VIF1 commands (not NOP/UNPACK data) with the
+        // micro-program address of MPG uploads and MSCAL starts, to see which models reach VU1.
+        {
+            static const uint32_t s_f9Count = []() { const char *e = std::getenv("PS2X_VIF1_F9"); return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u; }();
+            if (s_f9Count != 0u)
+            {
+                static long long s_armedFor = -1;
+                static uint32_t s_left = 0;
+                const long long tick = g_ps2CaptureTraceTick.load(std::memory_order_relaxed);
+                if (tick >= 0 && tick != s_armedFor)
+                {
+                    s_armedFor = tick;
+                    s_left = s_f9Count;
+                }
+                if (s_left != 0u && opcode != VIF_NOP)
+                {
+                    --s_left;
+                    if (opcode == VIF_MPG)
+                    {
+                        uint32_t hash = 2166136261u;
+                        const uint32_t bytes = (num ? num : 256u) * 8u;
+                        for (uint32_t i = 0; i < bytes && pos + i < sizeBytes; ++i)
+                            hash = (hash ^ data[pos + i]) * 16777619u;
+                        std::fprintf(stderr, "[vif1-f9] MPG addr=%04x size=%u hash=%08x\n", imm * 8u, bytes, hash);
+                    }
+                    else if (opcode == VIF_MSCAL || opcode == VIF_MSCALF || opcode == VIF_MSCNT)
+                        std::fprintf(stderr, "[vif1-f9] %s pc=%04x\n", opcode == VIF_MSCNT ? "MSCNT" : "MSCAL", imm * 8u);
+                    else if ((opcode & 0x60u) == 0x60u)
+                        std::fprintf(stderr, "[vif1-f9] UNPACK addr=%03x num=%u fmt=%02x\n", imm & 0x3FFu, num, opcode & 0x1Fu);
+                    else
+                        std::fprintf(stderr, "[vif1-f9] op=%02x imm=%04x num=%u\n", opcode, imm, num);
                 }
             }
         }

@@ -11,4 +11,5 @@ set PS2X_GS_STATS=1
 set PS2X_VU1_THREADS=0
 set PS2X_VU1_RECORD=captures/vu1rec
 set PS2X_VU1_RECORD_ON_F9=400
+set PS2X_VIF1_F9=4000
 "%EXE%" "%~dp0iso\SLUS_202.67" > "%~dp0run.log" 2>&1

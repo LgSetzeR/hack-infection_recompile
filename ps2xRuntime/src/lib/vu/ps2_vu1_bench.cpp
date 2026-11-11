@@ -368,6 +368,18 @@ namespace ps2x
             total = fnv(total, &c, sizeof(c));
             const uint64_t sum = checksum(vu1.state(), mem.getVU1Data(), PS2_VU1_DATA_SIZE);
             total = fnv(total, &sum, sizeof(sum));
+            // PS2X_VU1_BENCH_DUMP=<dir>: the state and data memory after each run, as after_<n>.bin (state, then data).
+            if (const char *dumpDir = std::getenv("PS2X_VU1_BENCH_DUMP"))
+            {
+                static int s_dumpIndex = 0;
+                const std::string path = std::string(dumpDir) + "/after_" + std::to_string(s_dumpIndex++) + ".bin";
+                if (std::FILE *file = std::fopen(path.c_str(), "wb"))
+                {
+                    std::fwrite(&vu1.state(), sizeof(VU1State), 1, file);
+                    std::fwrite(mem.getVU1Data(), 1, PS2_VU1_DATA_SIZE, file);
+                    std::fclose(file);
+                }
+            }
         }
         std::fprintf(stderr, "[bench] pass 1: %llu cycles in %zu runs (avg %.0f), CHECKSUM %016llx\n",
                      static_cast<unsigned long long>(cycles1), runs.size(), static_cast<double>(cycles1) / runs.size(),
