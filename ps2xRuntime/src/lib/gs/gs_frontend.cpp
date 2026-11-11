@@ -20,6 +20,9 @@
 
 // LOCAL PATCH: armed by the F9 hotkey (ps2_runtime.cpp): the draw trace runs for the next 3 VSyncs.
 std::atomic<long long> g_ps2CaptureTraceTick{-1};
+// LOCAL DEBUG: F6 cycles this (ps2_runtime.cpp) to compare speeds in place: bit 0 = VU1 runs on the VIF1 thread (no
+// workers), bit 1 = the GS worker rasterises every list itself (no band threads).
+std::atomic<int> g_ps2PerfTestMode{0};
 
 // The last values written to the transfer registers as the game wrote them, and the bytes of a GS->EE transfer
 // that PCSX2 has answered (both guarded by GS::m_stateMutex).

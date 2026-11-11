@@ -1954,6 +1954,7 @@ void VU1Interpreter::reportReservedInstruction(bool upper, uint32_t instruction)
 // <dir>/run_<n>.bin for the headless replay benchmark (ps2_vu1_bench.cpp). kind 0 = MSCAL (execute), 1 = MSCNT (resume,
 // only when no pipeline work is pending, so a fresh scheduler reproduces it). Use with PS2X_VU1_THREADS=0.
 extern std::atomic<long long> g_ps2CaptureTraceTick; // gs_frontend.cpp (F9 capture)
+extern std::atomic<int> g_ps2PerfTestMode;           // gs_frontend.cpp (F6: bit 0 VU1 runs inline, bit 1 GS draws inline)
 
 void VU1Interpreter::recordRun(uint32_t kind, uint32_t startPC, uint32_t top, uint32_t itop, uint32_t maxCycles,
                                const uint8_t *vuCode, uint32_t codeSize, const uint8_t *vuData, uint32_t dataSize)
@@ -2032,7 +2033,10 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
         captureVu1Program(vuCode, codeSize, memory->getVU1CodeGeneration(), startPC & microAddressMask());
     if (m_unit == Unit::VU1)
         recordRun(0u, startPC, top, itop, maxCycles, vuCode, codeSize, vuData, dataSize);
-    if (m_parallel &&
+    const bool vu1Inline = (g_ps2PerfTestMode.load(std::memory_order_relaxed) & 1) != 0;
+    if (vu1Inline && m_parallel)
+        m_parallel->drain();
+    if (!vu1Inline && m_parallel &&
         runInParallel(true, vuCode, codeSize, vuData, dataSize, gs, memory, startPC, top, itop, maxCycles))
         return;
     resetScheduler();
@@ -2069,7 +2073,10 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
         m_state.top = savedTop;
         m_state.itop = savedItop;
     }
-    if (m_parallel && runInParallel(false, vuCode, codeSize, vuData, dataSize, gs, memory, 0u, top, itop, maxCycles))
+    const bool vu1InlineResume = (g_ps2PerfTestMode.load(std::memory_order_relaxed) & 1) != 0;
+    if (vu1InlineResume && m_parallel)
+        m_parallel->drain();
+    if (!vu1InlineResume && m_parallel && runInParallel(false, vuCode, codeSize, vuData, dataSize, gs, memory, 0u, top, itop, maxCycles))
         return;
     m_state.top = top;
     m_state.itop = itop;

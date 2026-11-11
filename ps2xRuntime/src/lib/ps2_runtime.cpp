@@ -1176,6 +1176,13 @@ static void PollMarkHotkey(uint64_t currentTick)
     (void)padDown;
     const bool padPressed = padDown && !s_padWasDown;
     s_padWasDown = padDown;
+    if (IsKeyPressed(KEY_F6))
+    {
+        extern std::atomic<int> g_ps2PerfTestMode;
+        const int mode = (g_ps2PerfTestMode.load(std::memory_order_relaxed) + 1) & 3;
+        g_ps2PerfTestMode.store(mode, std::memory_order_relaxed);
+        std::fprintf(stderr, "[perf-mode] %d: VU1 %s, GS %s\n", mode, (mode & 1) ? "inline" : "workers", (mode & 2) ? "inline" : "bands");
+    }
     if (!IsKeyPressed(KEY_F8) && !padPressed)
         return;
     extern std::atomic<uint64_t> g_ps2AudioPlayedFrames;

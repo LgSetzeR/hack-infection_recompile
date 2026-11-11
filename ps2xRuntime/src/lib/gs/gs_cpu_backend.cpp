@@ -23,6 +23,8 @@
 
 using namespace GSInternal;
 
+extern std::atomic<int> g_ps2PerfTestMode; // gs_frontend.cpp (F6 speed comparison)
+
 namespace
 {
     float fabsQ(float q)
@@ -2322,7 +2324,7 @@ void GSCpuBackend::FlushPendingDrawsUnlocked(FlushReason reason)
     }
 
     // Small lists are not worth waking the band threads for.
-    if (m_bandCount <= 1u || m_pendingArea < 16384u)
+    if (m_bandCount <= 1u || m_pendingArea < 16384u || (g_ps2PerfTestMode.load(std::memory_order_relaxed) & 2) != 0)
     {
         const GsStatsClock::time_point rasterStart = collectStats ? GsStatsClock::now() : GsStatsClock::time_point{};
         RunPendingBand(m_pendingDraws, 0u, 1u);
