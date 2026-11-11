@@ -59,4 +59,13 @@ if (-not $exe -and (Test-Path $clang)) {
   Log 'MSVC falhou; tentando com Clang...'
   $exe = Build "$port\build-clang" "-DCMAKE_C_COMPILER=`"$clang`" -DCMAKE_CXX_COMPILER=`"$clang`"" 'Clang'
 }
+# Clang (codigo mais rapido): compila tambem em build-clang quando pedido (1B_COMPILAR_CLANG.bat) ou quando ja existe um
+# executavel la, para ele nunca ficar desatualizado. Os .bat de rodar preferem o executavel do Clang.
+$clangExe = Get-ChildItem "$port\build-clang" -Recurse -Filter ps2EntryRunner.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+if ((Test-Path $clang) -and ($env:PS2X_BUILD_CLANG -eq '1' -or $clangExe)) {
+  $before = if ($clangExe) { $clangExe.LastWriteTime } else { [datetime]::MinValue }
+  $c = Build "$port\build-clang" "-DCMAKE_C_COMPILER=`"$clang`" -DCMAKE_CXX_COMPILER=`"$clang`"" 'Clang'
+  $c = Get-ChildItem "$port\build-clang" -Recurse -Filter ps2EntryRunner.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($c) { Log "CLANG OK: $($c.FullName) ($($c.LastWriteTime))" } else { Log 'CLANG FALHOU: veja build.log (os .bat usam o executavel do MSVC)' }
+}
 if ($exe) { Log "SUCESSO: $($exe.FullName)" } else { Log 'FALHOU: veja build.log' }
