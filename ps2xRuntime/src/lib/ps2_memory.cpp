@@ -1705,6 +1705,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                     int tagsProcessed = 0;
                     uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
+                    uint32_t lastMadr = madr;
 
                     bool chainEnded = false;
                     while (tagsProcessed < kMaxChainTags && chainBuf.size() < kMaxChainBytes)
@@ -1804,6 +1805,11 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             break;
                         case 7:
                             dataAddr = tagAddr + 16;
+                            // On hardware TADR ends up behind the END tag and its data. .hack's VIF1 interrupt handler
+                            // reads the END tag back through TADR - 0x10 to find the next display list to start; with
+                            // TADR left on the tag it read the wrong qword and stopped after the first list (only the
+                            // floor of a town was drawn).
+                            tagAddr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
                             endChain = true;
                             break;
                         default:
@@ -1823,6 +1829,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                              tagInSPR ? 1 : 0, static_cast<uint32_t>(tag >> 32));
                         }
 
+                        // MADR follows the data: after a tag it points behind that tag's payload.
+                        lastMadr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
                         if (transferTagData)
                             appendVifTagData(currentTagAddr);
 
@@ -1850,6 +1858,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     }
 
                     m_ioRegisters[channelBase + 0x30] = tagAddr;
+                    // .hack's VIF1 interrupt handler finds the END tag of the list that just finished through
+                    // D1_MADR - 0x10 and starts the next display list from it; with MADR left stale only the first
+                    // list of every frame was drawn (a town showed just its floor).
+                    m_ioRegisters[channelBase + 0x10] = lastMadr;
                     m_ioRegisters[channelBase + 0x40] = asr0;
                     m_ioRegisters[channelBase + 0x50] = asr1;
                     chcr = (chcr & ~(0x3u << 4)) | ((asp & 0x3u) << 4);
