@@ -454,7 +454,10 @@ namespace ps2x::iop::detail
             return address;
         }
 
-        uint32_t candidate = alignUp(m_heapCursor, alignment);
+        // First fit from the bottom of the heap. Starting at the highest address ever handed out never reused freed
+        // blocks: the movie player allocates 0x28010 bytes for every movie, so after four movies the heap ran out and
+        // sceSifAllocIopHeap returned 0 (the stream then played IOP address 0: no music or voices from then on).
+        uint32_t candidate = alignUp(HeapBase, alignment);
         for (;;)
         {
             bool overlap = false;
@@ -494,7 +497,23 @@ namespace ps2x::iop::detail
 
     uint32_t IopMemory::maxFreeMemory() const
     {
-        return m_heapCursor < HeapLimit ? HeapLimit - m_heapCursor : 0u;
+        // The largest gap between allocations (the heap is first fit, so freed blocks count again).
+        std::vector<std::pair<uint32_t, uint32_t>> used;
+        used.reserve(m_allocations.size());
+        for (const auto &block : m_allocations)
+            if (block.address + block.size > HeapBase && block.address < HeapLimit)
+                used.emplace_back(block.address, block.address + block.size);
+        std::sort(used.begin(), used.end());
+        uint32_t best = 0u, cursor = HeapBase;
+        for (const auto &range : used)
+        {
+            if (range.first > cursor)
+                best = std::max(best, range.first - cursor);
+            cursor = std::max(cursor, range.second);
+        }
+        if (HeapLimit > cursor)
+            best = std::max(best, HeapLimit - cursor);
+        return best;
     }
 
     std::optional<IopMemory::Allocation> IopMemory::allocationContaining(uint32_t address) const

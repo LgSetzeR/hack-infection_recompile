@@ -604,9 +604,20 @@ namespace ps2x::iop::detail
             }
             const uint32_t bits = cpu.gpr[5];
             const uint32_t mode = cpu.gpr[6];
-            if (ordinal == 10 && m_currentThread == nullptr && !eventSatisfied(event->second, bits, mode) &&
-                m_waitOutsideThreadHook)
-                m_waitOutsideThreadHook();
+            // Keep running the hardware until this flag is set: one step can end at another device's interrupt (an
+            // AutoDMA stream on the other SPU2 core), and returning then made libsd's VoiceTransStatus report a transfer
+            // as finished while its DMA was still running, so the next sceSdVoiceTrans failed and the game waited forever
+            // for a sound bank (black screen at the desktop). About 2 s of IOP time at most.
+            if (ordinal == 10 && m_currentThread == nullptr && m_waitOutsideThreadHook)
+            {
+                int step = 0;
+                for (; step < 200 && !eventSatisfied(event->second, bits, mode); ++step)
+                    m_waitOutsideThreadHook();
+                static const bool s_traceSteps = std::getenv("PS2X_IOP_IRQ_TRACE") != nullptr; // LOCAL DEBUG
+                if (s_traceSteps && step > 0)
+                    std::fprintf(stderr, "[iop-irq] WaitEventFlag(%d, 0x%x) outside a thread: hardware run %d time(s)\n",
+                                 event->second.id, bits, step);
+            }
             if (eventSatisfied(event->second, bits, mode))
             {
                 if (cpu.gpr[7] != 0u)
