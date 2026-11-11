@@ -29,7 +29,7 @@
 #include <wrl.h>
 
 #include "WebView2.h"
-#include "WebView2EnvironmentOptions.h"
+// WebView2EnvironmentOptions.h does not compile with clang-cl; the default options (nullptr) are what the menu uses.
 #endif
 
 namespace fs = std::filesystem;
@@ -226,9 +226,8 @@ namespace ps2x::ingame
             wchar_t local[MAX_PATH] = {};
             SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, local);
             const std::wstring dataDir = std::wstring(local) + L"\\ShinobiLauncher\\WebView2Game";
-            auto options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
             const HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
-                nullptr, dataDir.c_str(), options.Get(),
+                nullptr, dataDir.c_str(), nullptr,
                 Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
                     [](HRESULT result, ICoreWebView2Environment *env) -> HRESULT
                     {
