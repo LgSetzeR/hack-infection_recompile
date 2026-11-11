@@ -352,6 +352,8 @@ namespace ps2x::pgs
         s.regs = regs;
     }
 
+    static uint64_t g_evBytes[4] = {}; // LOCAL DEBUG (PS2X_PGS_EV): bytes per GIF path since the last scanout
+
     void gifTransfer(uint32_t path, const uint8_t *data, uint32_t sizeBytes)
     {
         if (ps2x::pcsx2gs::wanted())
@@ -362,6 +364,18 @@ namespace ps2x::pgs
         std::lock_guard<std::mutex> lock(s.mutex);
         if (!startLocked(s))
             return;
+        g_evBytes[path & 3u] += sizeBytes;
+        {
+            static const int s_evLevel = []() { const char *e = std::getenv("PS2X_PGS_EV"); return e ? std::atoi(e) : 0; }();
+            const uint64_t tick = s.regs ? s.regs->vsyncTick.load() : 0u;
+            if (s_evLevel >= 2 && tick >= 1400u && tick < 1404u)
+            {
+                uint64_t q[4] = {};
+                std::memcpy(q, data, std::min<uint32_t>(sizeBytes, 32u));
+                std::fprintf(stderr, "[pgs-ev]   t=%llu path=%u size=%u tag=%016llx %016llx | %016llx %016llx\n", (unsigned long long)tick, path,
+                             sizeBytes, (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2], (unsigned long long)q[3]);
+            }
+        }
         s.gs.gif_transfer(path, data, sizeBytes & ~15u);
     }
 
@@ -377,6 +391,15 @@ namespace ps2x::pgs
             return;
         s.gs.flush();
         copyPrivilegedLocked(s);
+        static const bool s_ev = std::getenv("PS2X_PGS_EV") != nullptr;
+        if (s_ev)
+        {
+            std::fprintf(stderr, "[pgs-ev] scanout tick=%llu dispfb=%llx pmode=%llx smode2=%llx bytes vu1=%llu path2=%llu gif=%llu host=%llu\n",
+                         (unsigned long long)s.regs->vsyncTick.load(), (unsigned long long)s.regs->dispfb2, (unsigned long long)s.regs->pmode,
+                         (unsigned long long)s.regs->smode2, (unsigned long long)g_evBytes[0], (unsigned long long)g_evBytes[1],
+                         (unsigned long long)g_evBytes[2], (unsigned long long)g_evBytes[3]);
+            g_evBytes[0] = g_evBytes[1] = g_evBytes[2] = g_evBytes[3] = 0;
+        }
         VSyncInfo info = {};
         info.phase = s.field ^= 1u;
         info.dst_layout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;

@@ -1286,6 +1286,12 @@ namespace ps2_stubs
             runtime->memory().syncVif1For(0xFFFF0022u);
         const uint32_t envAddr = getRegU32(ctx, 4);
         const uint32_t which = getRegU32(ctx, 5) & 1u;
+        if (runtime && std::getenv("PS2X_PGS_EV") != nullptr) // LOCAL DEBUG
+        {
+            const uint64_t t = runtime->memory().gs().vsyncTick.load();
+            if (t >= 1400u && t < 1404u)
+                std::fprintf(stderr, "[pgs-ev] EE sceGsSwapDBuff t=%llu which=%u deferred=%d\n", (unsigned long long)t, which, deferred ? 1 : 0);
+        }
 
         GsDBuffMem db{};
         if (!runtime || !readGsDBuff(rdram, envAddr, db))

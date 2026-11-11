@@ -1911,8 +1911,15 @@ namespace
         auto &regs = runtime->memory().gs();
         regs.pmode = env.pmode;
         regs.smode2 = env.smode2;
-        regs.dispfb1 = env.dispfb;
-        regs.display1 = env.display;
+        // libgraph's sceGsPutDispEnv writes read circuit 2 only (PMODE, SMODE2, DISPFB2, DISPLAY2, BGCOLOR). Circuit 1
+        // belongs to the game: .hack sets DISPFB1/DISPLAY1 itself right before sceGsSwapDBuff and blends the two
+        // circuits through PMODE; overwriting circuit 1 here showed the wrong buffer on renderers that emulate both
+        // circuits (flicker and black movie frames on the Vulkan renderer). It is only seeded while still unset.
+        if (regs.dispfb1 == 0u && regs.display1 == 0u)
+        {
+            regs.dispfb1 = env.dispfb;
+            regs.display1 = env.display;
+        }
         regs.dispfb2 = env.dispfb;
         regs.display2 = env.display;
         regs.bgcolor = env.bgcolor;

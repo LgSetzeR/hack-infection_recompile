@@ -1605,6 +1605,19 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                 return true;
             }
 
+            // PATH3 (the GIF channel) is fed from the game's CPU thread, while VIF1 lists and the deferred register writes
+            // of sceGsSwapDBuff run later on the VIF1 thread. Without waiting, a GIF packet sent AFTER a swap reached the GS
+            // BEFORE the swap's drawing environment and clear sprite: .hack's movie player swaps, then draws the decoded
+            // picture through PATH3, so the clear landed on top of the picture (black movie frames, and draws going to
+            // the wrong buffer). Keep the order the game used.
+            if (channelBase == 0x1000A000u && (value & 0x100u) != 0u)
+                syncVif1();
+            if (channelBase == 0x1000A000u && std::getenv("PS2X_PGS_EV") != nullptr) // LOCAL DEBUG
+            {
+                const uint64_t t = gs().vsyncTick.load();
+                if (t >= 1400u && t < 1404u)
+                    std::fprintf(stderr, "[pgs-ev] EE gif kick t=%llu madr=%x qwc=%x chcr=%x\n", (unsigned long long)t, m_ioRegisters[channelBase + 0x10], m_ioRegisters[channelBase + 0x20], value);
+            }
             if ((channelBase == 0x1000A000u || channelBase == 0x10009000u || channelBase == 0x10008000u) && (m_gsVRAM || channelBase == 0x10008000u))
             {
                 auto enqueueTransfer = [&](uint32_t srcAddr, uint32_t qwCount)
