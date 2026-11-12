@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <random>
 #include <vector>
+#include <array>
+#include <utility>
 #include <string>
 #include <atomic>
 #include <algorithm>
@@ -202,6 +204,25 @@ void ps2xDothackVu0LiveCompare(PS2Runtime &runtime)
 }
 
 
+namespace
+{
+    struct Vu0StubEntry { const char *name; uint32_t addr; void (*stub)(uint8_t *, R5900Context *, PS2Runtime *); };
+    void (*g_vu0StubFns[64])(uint8_t *, R5900Context *, PS2Runtime *) = {};
+    // The generated stub wrappers return to the caller by setting pc = $ra before calling the stub; do the same.
+    template <int I>
+    void vu0StubWrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ctx->pc = GPR_U32(ctx, 31);
+        g_vu0StubFns[I](rdram, ctx, runtime);
+    }
+    template <int... Is>
+    constexpr auto makeWrappers(std::integer_sequence<int, Is...>)
+    {
+        return std::array<void (*)(uint8_t *, R5900Context *, PS2Runtime *), sizeof...(Is)>{&vu0StubWrapper<Is>...};
+    }
+    const auto g_vu0StubWrappers = makeWrappers(std::make_integer_sequence<int, 64>{});
+}
+
 // PS2X_VU0_STUB=<names|all>: put the hand-written stubs back for the listed libvu0 functions (comma separated, without the
 // sceVu0 prefix, e.g. "Normalize,RotMatrixX"; "rot" = every rotation function, "all" = all of them), to find which one
 // changes the game's behaviour.
@@ -210,8 +231,7 @@ void ps2xDothackVu0StubSelect(PS2Runtime &runtime)
     const char *spec = std::getenv("PS2X_VU0_STUB");
     if (!spec || !*spec)
         return;
-    struct Entry { const char *name; uint32_t addr; void (*stub)(uint8_t *, R5900Context *, PS2Runtime *); };
-    static const Entry entries[] = {
+    static const Vu0StubEntry entries[] = {
         {"AddVector", 0x110888, &ps2_stubs::sceVu0AddVector},
         {"ApplyMatrix", 0x110668, &ps2_stubs::sceVu0ApplyMatrix},
         {"CameraMatrix", 0x110ca0, &ps2_stubs::sceVu0CameraMatrix},
@@ -255,13 +275,14 @@ void ps2xDothackVu0StubSelect(PS2Runtime &runtime)
     };
     const std::string list = std::string(",") + spec + ",";
     int count = 0;
-    for (const Entry &e : entries)
+    for (const Vu0StubEntry &e : entries)
     {
         const std::string key = std::string(",") + e.name + ",";
         const bool rot = std::strncmp(e.name, "RotMatrix", 9) == 0;
         if (list.find(",all,") != std::string::npos || list.find(key) != std::string::npos || (rot && list.find(",rot,") != std::string::npos))
         {
-            runtime.replaceFunction(e.addr, e.stub);
+            g_vu0StubFns[&e - entries] = e.stub;
+            runtime.replaceFunction(e.addr, g_vu0StubWrappers[&e - entries]);
             ++count;
         }
     }
