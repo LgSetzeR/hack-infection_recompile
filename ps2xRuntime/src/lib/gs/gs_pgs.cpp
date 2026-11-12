@@ -354,17 +354,94 @@ namespace ps2x::pgs
 
     static uint64_t g_evBytes[4] = {}; // LOCAL DEBUG (PS2X_PGS_EV): bytes per GIF path since the last scanout
 
+
+    // LOCAL DEBUG (PS2X_PGS_CHECK=1): follows the GIF tags of each path and reports register writes that make no sense
+    // (a stream that lost its place), with the path and where in the transfer it happened.
+    static void checkGifStream(uint32_t path, const uint8_t *data, uint32_t size, uint64_t tick)
+    {
+        struct St { uint32_t nloop = 0, nreg = 0, flg = 0, reg = 0; uint64_t regs = 0, tagLo = 0; bool eop = true; uint64_t bytes = 0; uint32_t lastSize = 0; };
+        static St st[4];
+        static int s_reports = 0;
+        St &t = st[path & 3u];
+        auto report = [&](const char *what, uint32_t off, uint64_t lo, uint64_t hi) {
+            if (s_reports++ < 40)
+                std::fprintf(stderr, "[pgs-check] t=%llu path=%u %s at +%u of %u (prev transfer %u) lo=%016llx hi=%016llx | tag=%016llx regs=%016llx nloop left=%u flg=%u\n",
+                             (unsigned long long)tick, path, what, off, size, t.lastSize, (unsigned long long)lo, (unsigned long long)hi,
+                             (unsigned long long)t.tagLo, (unsigned long long)t.regs, t.nloop, t.flg);
+        };
+        auto ad = [&](uint32_t off, uint64_t lo, uint64_t hi) {
+            const uint32_t addr = (uint32_t)(hi & 0xFFu);
+            if (addr > 0x62u) report("A+D bad address", off, lo, hi);
+            else if (addr == 0x4Eu || addr == 0x4Fu) { const uint32_t psm = (uint32_t)((lo >> 24) & 0xFu); if (psm != 0u && psm != 1u && psm != 2u && psm != 10u) report("ZBUF bad psm", off, lo, hi); }
+            else if (addr == 0x53u && (lo & 3u) == 1u) report("TRXDIR readback", off, lo, hi);
+        };
+        { static int s_dump = 0; if (path == 1u && size >= 80u && s_dump < 6) { ++s_dump; std::fprintf(stderr, "[pgs-check] path1 transfer size=%u nloopleft=%u:", size, t.nloop);
+            for (uint32_t o = 0; o + 16u <= size; o += 16u) { if (o >= 112u && o + 48u < size) continue; uint64_t q[2]; std::memcpy(q, data + o, 16); std::fprintf(stderr, " [%u]%016llx_%016llx", o, (unsigned long long)q[1], (unsigned long long)q[0]); }
+            std::fprintf(stderr, "\n"); } }
+        uint32_t off = 0;
+        while (off + 16u <= size)
+        {
+            uint64_t lo, hi;
+            std::memcpy(&lo, data + off, 8); std::memcpy(&hi, data + off + 8, 8);
+            if (t.nloop == 0u)
+            {
+                t.tagLo = lo; t.regs = hi; t.nloop = (uint32_t)(lo & 0x7FFFu); t.eop = ((lo >> 15) & 1u) != 0u;
+                t.flg = (uint32_t)((lo >> 58) & 3u); t.nreg = (uint32_t)((lo >> 60) & 0xFu); if (t.nreg == 0u) t.nreg = 16u; t.reg = 0;
+                if ((lo >> 16) & 0x3FFFFFFFull) { /* bits 16..45 are unused in a tag */ if (((lo >> 16) & 0x3FFFFFFFull) != 0ull && s_reports < 40) report("tag with unused bits set", off, lo, hi); }
+                off += 16u;
+                continue;
+            }
+            if (t.flg == 0u)
+            {
+                const uint32_t r = (uint32_t)((t.regs >> (t.reg * 4u)) & 0xFu);
+                if (r == 0xEu) ad(off, lo, hi);
+                if (++t.reg == t.nreg) { t.reg = 0; --t.nloop; }
+                off += 16u;
+            }
+            else if (t.flg == 1u)
+            {
+                // REGLIST: 64-bit items, padded to a qword at the end.
+                const uint32_t total = t.nloop * t.nreg;
+                const uint32_t qw = (total + 1u) / 2u;
+                const uint32_t take = std::min<uint32_t>(qw * 16u, size - off);
+                off += take; t.nloop = take == qw * 16u ? 0u : t.nloop; if (take != qw * 16u) { report("REGLIST split across transfers", off, lo, hi); t.nloop = 0; }
+            }
+            else
+            {
+                const uint32_t take = std::min<uint32_t>(t.nloop * 16u, size - off);
+                off += take; t.nloop -= take / 16u;
+            }
+        }
+        t.lastSize = size;
+    }
+
     void gifTransfer(uint32_t path, const uint8_t *data, uint32_t sizeBytes)
     {
         if (ps2x::pcsx2gs::wanted())
             return ps2x::pcsx2gs::gifTransfer(path, data, sizeBytes);
         if (!data || sizeBytes < 16u || path > PathHost || !active())
             return;
+        if (path == 1u) // PATH2 (VIF1 DIRECT)
+        {
+            // A DIRECT that continues a GIF IMAGE transfer comes with a tag the VIF1 interpreter made up for the CPU GS
+            // (marked in the unused REGS half). paraLLEl-GS keeps the transfer state itself and already has the game's
+            // tag: with ours it read the last qword of every texture as a GIF tag and lost its place in the stream.
+            uint64_t regsHalf = 0u;
+            std::memcpy(&regsHalf, data + 8u, sizeof(regsHalf));
+            if (regsHalf == 0x53594E5449474154ull)
+            {
+                data += 16u;
+                sizeBytes -= 16u;
+                if (sizeBytes < 16u)
+                    return;
+            }
+        }
         State &s = state();
         std::lock_guard<std::mutex> lock(s.mutex);
         if (!startLocked(s))
             return;
         g_evBytes[path & 3u] += sizeBytes;
+        { static const bool s_chk = std::getenv("PS2X_PGS_CHECK") != nullptr; if (s_chk) checkGifStream(path, data, sizeBytes & ~15u, s.regs ? s.regs->vsyncTick.load() : 0u); }
         {
             static const int s_evLevel = []() { const char *e = std::getenv("PS2X_PGS_EV"); return e ? std::atoi(e) : 0; }();
             const uint64_t tick = s.regs ? s.regs->vsyncTick.load() : 0u;
