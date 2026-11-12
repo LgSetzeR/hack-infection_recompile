@@ -1131,7 +1131,18 @@ static void UpdateStatsTitle(uint64_t currentTick)
 static void CaptureOnHotkey(uint64_t currentTick, const uint8_t *rgba, uint32_t width, uint32_t height, uint32_t strideBytes)
 {
 #if !defined(__ANDROID__)
-    if (!IsKeyPressed(KEY_F9) || width == 0u || height == 0u)
+    // A gamepad can do the same: View/Select + right stick click (R3), in case F9 is taken by a recording overlay.
+    bool padCombo = false;
+    {
+        static bool s_prev = false;
+        bool now = false;
+        for (int i = 0; i < 4; ++i)
+            if (IsGamepadAvailable(i) && IsGamepadButtonDown(i, GAMEPAD_BUTTON_MIDDLE_LEFT) && IsGamepadButtonDown(i, GAMEPAD_BUTTON_RIGHT_THUMB))
+                now = true;
+        padCombo = now && !s_prev;
+        s_prev = now;
+    }
+    if ((!IsKeyPressed(KEY_F9) && !padCombo) || width == 0u || height == 0u)
         return;
     std::error_code ec;
     std::filesystem::create_directories("captures", ec);
@@ -1767,6 +1778,40 @@ std::atomic<uint64_t> g_ps2IopCalls{0};
 
 void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
 {
+    // LOCAL PATCH: keep the IOP from running ahead of real time. Busy guest loops (the movie player polls constantly)
+    // charge EE cycles faster than the wall clock, and the IOP followed: the SPU2 then made ~20% more samples than the
+    // speakers play, and the full output ring dropped 10 ms pieces (the crackle in the movies). Cycles over the real-time
+    // budget (plus 40 ms of slack) are held back and given to the IOP as soon as the clock catches up, so none are lost.
+    // PS2X_IOP_REALTIME=0 turns this off.
+    {
+        static const bool s_realtime = []() { const char *e = std::getenv("PS2X_IOP_REALTIME"); return !(e && e[0] == '0'); }();
+        if (s_realtime)
+        {
+            static std::chrono::steady_clock::time_point s_start{};
+            static uint64_t s_issued = 0u, s_held = 0u, s_budget = 0u;
+            static uint32_t s_tick = 0u;
+            constexpr uint64_t kClock = 294912000ull;
+            constexpr uint64_t kSlack = kClock / 25u; // 40 ms
+            if (s_start == std::chrono::steady_clock::time_point{})
+                s_start = std::chrono::steady_clock::now();
+            if ((s_tick++ & 63u) == 0u || s_issued + s_held + eeCycles > s_budget)
+            {
+                const uint64_t us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                              std::chrono::steady_clock::now() - s_start).count());
+                s_budget = us * (kClock / 1000000ull) + kSlack;
+                if (s_issued + kClock < s_budget) // far behind (pause, load): do not let a debt of real time build up
+                    s_issued = s_budget - kClock;
+            }
+            uint64_t want = s_held + eeCycles;
+            const uint64_t room = s_budget > s_issued ? s_budget - s_issued : 0u;
+            const uint64_t give = std::min(want, room);
+            s_held = want - give;
+            s_issued += give;
+            if (give == 0u)
+                return;
+            eeCycles = give;
+        }
+    }
     // This is called up to millions of times a second: two clock reads per call cost 100+ ms of every second on the game's
     // CPU thread (the timer measured more than the thing it timed). Time one call in 32 and count it 32 times.
     static thread_local uint32_t s_calls = 0u;
