@@ -1338,7 +1338,7 @@ static void DumpPresentedFrame(uint64_t currentTick, const uint8_t *rgba, uint32
                     static_cast<size_t>(dumpWidth) * 4u);
     }
     const std::string name = std::string(s_frameDumpDir) + "/frame_" + std::to_string(s_frameDumpIndex++) + "_t" +
-                             std::to_string(currentTick) + "_fbp" + std::to_string(displayFbp);
+                             std::to_string(currentTick) + "_g" + std::to_string(ps2x::settings::gameFrames()) + "_fbp" + std::to_string(displayFbp);
     // LOCAL PATCH: PS2X_FRAME_DUMP_RAW=1 writes an uncompressed PPM (a couple of ms) so dumping every presented frame
     // does not slow the game and the frames really are consecutive.
     static const bool s_dumpRaw = std::getenv("PS2X_FRAME_DUMP_RAW") != nullptr;

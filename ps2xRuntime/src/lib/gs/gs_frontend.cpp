@@ -660,6 +660,25 @@ void GS::latchPresentationOnDisplaySwap()
     const uint64_t dispfb2 = m_privRegs->dispfb2;
     const uint64_t previous1 = m_lastSwapDispfb1.exchange(dispfb1);
     const uint64_t previous2 = m_lastSwapDispfb2.exchange(dispfb2);
+    // LOCAL PATCH: an F9 capture also saves the whole graphics memory (captures/f9_t<tick>.vram.bin) two VSyncs later,
+    // so the textures and palettes the traced frame used can be looked at.
+    {
+        static long long s_savedFor = -1;
+        const long long cap = g_ps2CaptureTraceTick.load(std::memory_order_relaxed);
+        const long long tick = static_cast<long long>(m_privRegs->vsyncTick.load());
+        if (cap >= 0 && cap != s_savedFor && tick >= cap + 2 && m_backend)
+        {
+            s_savedFor = cap;
+            m_backend->Flush();
+            m_backend->Sync(GSSyncReason::DebugReadback);
+            const std::string name = "captures/f9_t" + std::to_string(cap - 1) + ".vram.bin";
+            if (FILE *f = std::fopen(name.c_str(), "wb"))
+            {
+                std::fwrite(m_localMemoryStorage, 1, m_localMemorySize, f);
+                std::fclose(f);
+            }
+        }
+    }
     // LOCAL DEBUG: PS2X_GS_VRAM_AT_ARM=<file>:<ticks> saves the whole graphics memory once, <ticks> VSyncs after a game hook
     // armed the recording (g_ps2Vu1RecordArmed), with the tick in the log.
     {
