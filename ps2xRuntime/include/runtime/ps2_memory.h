@@ -534,6 +534,8 @@ public:
     std::deque<Vif1Job> m_vif1Jobs;        // m_vif1Mutex
     bool m_vif1Stop = false;               // m_vif1Mutex
     uint64_t m_vif1Finished = 0u;          // m_vif1Mutex
+    uint64_t m_vif1MarkersQueued = 0u;     // m_vif1Mutex: markers pushed (queueVif1Marker)
+    uint64_t m_vif1MarkersDone = 0u;       // m_vif1Mutex: markers the VIF1 thread has run
     uint32_t m_vif1StopBits = 0u;          // m_vif1Mutex: D/T stop bits of the last VU1 run
     bool m_vif1StopPending = false;        // m_vif1Mutex
     std::atomic<uint64_t> m_vif1Queued{0u};

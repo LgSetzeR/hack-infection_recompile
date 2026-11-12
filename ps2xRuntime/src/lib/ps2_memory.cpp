@@ -1605,13 +1605,6 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                 return true;
             }
 
-            // PATH3 (the GIF channel) is fed from the game's CPU thread, while VIF1 lists and the deferred register writes
-            // of sceGsSwapDBuff run later on the VIF1 thread. Without waiting, a GIF packet sent AFTER a swap reached the GS
-            // BEFORE the swap's drawing environment and clear sprite: .hack's movie player swaps, then draws the decoded
-            // picture through PATH3, so the clear landed on top of the picture (black movie frames, and draws going to
-            // the wrong buffer). Keep the order the game used.
-            if (channelBase == 0x1000A000u && (value & 0x100u) != 0u)
-                syncVif1();
             if (channelBase == 0x1000A000u && std::getenv("PS2X_PGS_EV") != nullptr) // LOCAL DEBUG
             {
                 const uint64_t t = gs().vsyncTick.load();
@@ -2590,6 +2583,11 @@ void PS2Memory::vif1ThreadMain()
             {
                 std::fprintf(stderr, "[vif1] marker failed: %s\n", error.what());
             }
+            {
+                std::lock_guard<std::mutex> lock(m_vif1Mutex);
+                ++m_vif1MarkersDone;
+            }
+            m_vif1DoneCv.notify_all();
             continue;
         }
         const bool timed = dmaTiming().enabled;
@@ -2760,6 +2758,7 @@ void PS2Memory::queueVif1Marker(std::function<void()> marker)
         Vif1Job job;
         job.marker = std::move(marker);
         m_vif1Jobs.push_back(std::move(job));
+        ++m_vif1MarkersQueued;
     }
     m_vif1WorkCv.notify_one();
 }
@@ -2776,6 +2775,32 @@ void PS2Memory::syncVif1()
     t_syncAddress = 0u;
     if (!m_vif1Async || t_onVif1Thread)
         return;
+    // Markers (the deferred register writes of sceGsSwapDBuff, the frame-end snapshot) ride the same queue but are not
+    // transfers, so the wait below never covered one queued behind the last transfer: PATH3 data the game sent AFTER a
+    // swap reached the GS BEFORE the swap's drawing environment and clear sprite (.hack's movie player swaps, then draws
+    // the picture through PATH3: the clear landed on top of it). Wait for the markers queued so far first.
+    {
+        std::unique_lock<std::mutex> lock(m_vif1Mutex);
+        const uint64_t markers = m_vif1MarkersQueued;
+        auto markersDone = [this, markers]() { return m_vif1Stop || m_vif1MarkersDone >= markers; };
+        const bool hookOwner = std::this_thread::get_id() == m_vif1Owner;
+        while (!markersDone())
+        {
+            if (m_vif1WaitHook && hookOwner && !t_inVif1WaitHook)
+            {
+                lock.unlock();
+                t_inVif1WaitHook = true;
+                m_vif1WaitHook();
+                t_inVif1WaitHook = false;
+                lock.lock();
+                if (markersDone())
+                    break;
+                m_vif1DoneCv.wait_for(lock, std::chrono::microseconds(500), markersDone);
+            }
+            else
+                m_vif1DoneCv.wait(lock, markersDone);
+        }
+    }
     const uint64_t queued = m_vif1Queued.load(std::memory_order_acquire);
     const bool owner = std::this_thread::get_id() == m_vif1Owner;
     if (queued == 0u || (owner && queued == m_vif1Applied))
