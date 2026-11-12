@@ -63,6 +63,31 @@ void ps2xDothackVu0SelfTest(uint8_t *rdram, PS2Runtime *runtime)
         {"sceVu0ViewScreenMatrix", &ps2_stubs::sceVu0ViewScreenMatrix, &sceVu0ViewScreenMatrix_0x110e78},
     };
     constexpr uint32_t base = 0x01E00000u, span = 0x800u;
+    {
+        // libm (double precision, passed as 64-bit values in a0/a1 and returned in v0)
+        auto d2u = [](double d) { uint64_t u; std::memcpy(&u, &d, 8); return u; };
+        auto u2d = [](uint64_t u) { double d; std::memcpy(&d, &u, 8); return d; };
+        struct T { const char *n; Fn f; double a, b, expect; };
+        const T tests[] = {{"atan2", &atan2_0x127d88, 1.0, 1.0, std::atan2(1.0, 1.0)}, {"fabs", &fabs_0x127008, -2.5, 0, 2.5},
+                           {"sin", &sin_0x1274c8, 0.5, 0, std::sin(0.5)}, {"cos", &cos_0x126ee0, 0.5, 0, std::cos(0.5)},
+                           {"sqrt", &sqrt_0x127db8, 2.0, 0, std::sqrt(2.0)}, {"atan", &atan_0x1269d0, 0.7, 0, std::atan(0.7)},
+                           {"floor", &floor_0x127040, -1.5, 0, -2.0},
+                           {"dpadd", &dpadd_0x12a1b0, 1.25, 2.5, 3.75}, {"dpsub", &dpsub_0x12a208, 1.25, 2.5, -1.25},
+                           {"dpmul", &dpmul_0x12a270, 1.1, 3.3, 1.1 * 3.3}, {"dpdiv", &dpdiv_0x12a520, 1.0, 3.0, 1.0 / 3.0},
+                           {"dpmul2", &dpmul_0x12a270, 0.123456789, 0.987654321, 0.123456789 * 0.987654321},
+                           {"atan_small", &atan_0x1269d0, 0.3, 0, std::atan(0.3)}, {"atan_big", &atan_0x1269d0, 3.0, 0, std::atan(3.0)},
+                           {"atan2b", &atan2_0x127d88, 1.0, 2.0, std::atan2(1.0, 2.0)}};
+        for (const T &t : tests)
+        {
+            R5900Context cStore; R5900Context *cp = &cStore;
+            SET_GPR_U64(cp, 4, d2u(t.a));
+            SET_GPR_U64(cp, 5, d2u(t.b));
+            SET_GPR_U32(cp, 29, 0x01F00000u);
+            SET_GPR_U32(cp, 31, 0u);
+            t.f(rdram, cp, runtime);
+            std::fprintf(stderr, "[vu0test] libm %s -> %.9f (expect %.9f)\n", t.n, u2d(GPR_U64(cp, 2)), t.expect);
+        }
+    }
     std::mt19937 rng(1234);
     const float range = std::getenv("PS2X_VU0_SELFTEST_RANGE") ? std::atof(std::getenv("PS2X_VU0_SELFTEST_RANGE")) : 2.0f; std::uniform_real_distribution<float> dist(-range, range);
     for (const Entry &e : entries)
@@ -140,6 +165,9 @@ namespace
         {0x1106e0u, "OuterProduct", &ps2_stubs::sceVu0OuterProduct, &sceVu0OuterProduct_0x1106e0, 16u},
         {0x110d50u, "NormalLightMatrix", &ps2_stubs::sceVu0NormalLightMatrix, &sceVu0NormalLightMatrix_0x110d50, 64u},
         {0x110ca0u, "CameraMatrix", &ps2_stubs::sceVu0CameraMatrix, &sceVu0CameraMatrix_0x110ca0, 64u},
+        {0x1108d0u, "ScaleVector", &ps2_stubs::sceVu0ScaleVector, &sceVu0ScaleVector_0x1108d0, 16u},
+        {0x111200u, "ScaleVectorXYZ", &ps2_stubs::sceVu0ScaleVectorXYZ, &sceVu0ScaleVectorXYZ_0x111200, 16u},
+        {0x110e10u, "LightColorMatrix", &ps2_stubs::sceVu0LightColorMatrix, &sceVu0LightColorMatrix_0x110e10, 64u},
     };
     std::atomic<int> g_liveReports{0};
     template <int I>
@@ -155,6 +183,8 @@ namespace
         if (l.outBytes)
             std::memcpy(before, rdram + dst, l.outBytes);
         R5900Context copy = *ctx;
+        const uint32_t stubA2 = GPR_U32(ctx, 6);
+        const float stubF12 = ctx->f[12];
         l.stub(rdram, &copy, runtime);
         const float stubF0 = copy.f[0];
         if (l.outBytes)
@@ -179,7 +209,7 @@ namespace
         }
         else if (!(stubF0 == ctx->f[0] || std::fabs(stubF0 - ctx->f[0]) <= 1e-4f * std::max(1.0f, std::fabs(ctx->f[0]))))
             differ = true;
-        if (differ && g_liveReports.fetch_add(1) < 60)
+        if (differ && g_liveReports.fetch_add(1) < 400)
         {
             float o[4] = {};
             if (l.outBytes)
@@ -187,8 +217,8 @@ namespace
             float so[4] = {};
             if (l.outBytes)
                 std::memcpy(so, stubOut, 16);
-            std::fprintf(stderr, "[vu0live] %s ra=%x in=(%g %g %g %g) in2=(%g %g %g %g) real=(%g %g %g %g) stub=(%g %g %g %g) f0 real=%g stub=%g\n",
-                         l.name, ra, in1[0], in1[1], in1[2], in1[3], in2[0], in2[1], in2[2], in2[3], o[0], o[1], o[2], o[3],
+            std::fprintf(stderr, "[vu0live] %s ra=%x a2=%x f12=%g in=(%g %g %g %g) in2=(%g %g %g %g) real=(%g %g %g %g) stub=(%g %g %g %g) f0 real=%g stub=%g\n",
+                         l.name, ra, stubA2, stubF12, in1[0], in1[1], in1[2], in1[3], in2[0], in2[1], in2[2], in2[3], o[0], o[1], o[2], o[3],
                          so[0], so[1], so[2], so[3], ctx->f[0], stubF0);
         }
     }
@@ -201,6 +231,9 @@ void ps2xDothackVu0LiveCompare(PS2Runtime &runtime)
     runtime.replaceFunction(g_live[2].addr, &liveCmp<2>);
     runtime.replaceFunction(g_live[3].addr, &liveCmp<3>);
     runtime.replaceFunction(g_live[4].addr, &liveCmp<4>);
+    runtime.replaceFunction(g_live[5].addr, &liveCmp<5>);
+    runtime.replaceFunction(g_live[6].addr, &liveCmp<6>);
+    runtime.replaceFunction(g_live[7].addr, &liveCmp<7>);
 }
 
 
