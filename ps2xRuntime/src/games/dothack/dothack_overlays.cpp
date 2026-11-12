@@ -27,6 +27,8 @@ void ps2xRegisterOverlay_toppage(PS2Runtime &runtime);
 #include <atomic>
 extern std::atomic<bool> g_ps2Vu1RecordArmed; // ps2_vu1_core.cpp (LOCAL DEBUG)
 void ps2xDothackVu0SelfTest(uint8_t *rdram, PS2Runtime *runtime); // dothack_vu0test.cpp (LOCAL DEBUG)
+void ps2xDothackVu0LiveCompare(PS2Runtime &runtime);
+void ps2xDothackVu0StubSelect(PS2Runtime &runtime);
 namespace
 {
     constexpr uint32_t kOverlayBase = 0x00400800u;
@@ -493,6 +495,9 @@ namespace
 
     void applyDothackInfection(PS2Runtime &runtime)
     {
+        ps2xDothackVu0StubSelect(runtime); // PS2X_VU0_STUB (diagnostic)
+        if (std::getenv("PS2X_VU0_LIVECMP")) // LOCAL DEBUG
+            ps2xDothackVu0LiveCompare(runtime);
         if (std::getenv("PS2X_VU0_SELFTEST")) // LOCAL DEBUG
         {
             ps2xDothackVu0SelfTest(runtime.memory().getRDRAM(), &runtime);

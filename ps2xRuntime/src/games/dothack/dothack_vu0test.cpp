@@ -7,8 +7,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <random>
 #include <vector>
+#include <string>
+#include <atomic>
+#include <algorithm>
 
 void ps2xDothackVu0SelfTest(uint8_t *rdram, PS2Runtime *runtime)
 {
@@ -58,7 +62,7 @@ void ps2xDothackVu0SelfTest(uint8_t *rdram, PS2Runtime *runtime)
     };
     constexpr uint32_t base = 0x01E00000u, span = 0x800u;
     std::mt19937 rng(1234);
-    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    const float range = std::getenv("PS2X_VU0_SELFTEST_RANGE") ? std::atof(std::getenv("PS2X_VU0_SELFTEST_RANGE")) : 2.0f; std::uniform_real_distribution<float> dist(-range, range);
     for (const Entry &e : entries)
     {
         int bad = 0;
@@ -75,8 +79,9 @@ void ps2xDothackVu0SelfTest(uint8_t *rdram, PS2Runtime *runtime)
                 std::memcpy(rdram + base, init.data(), span);
                 R5900Context ctxStore; R5900Context *ctxp = &ctxStore; R5900Context &ctx = ctxStore;
                 SET_GPR_U32(ctxp, 4, base);
-                SET_GPR_U32(ctxp, 5, base + 0x100u);
-                SET_GPR_U32(ctxp, 6, base + 0x200u);
+                static const int alias = std::getenv("PS2X_VU0_SELFTEST_ALIAS") ? std::atoi(std::getenv("PS2X_VU0_SELFTEST_ALIAS")) : 0;
+                SET_GPR_U32(ctxp, 5, alias == 1 ? base : base + 0x100u);
+                SET_GPR_U32(ctxp, 6, alias == 2 ? base : base + 0x200u);
                 const bool countArg = std::strstr(e.name, "RotTransPers") != nullptr;
                 SET_GPR_U32(ctxp, 7, countArg ? 3u : base + 0x300u);
                 SET_GPR_U32(ctxp, 8, base + 0x400u);
@@ -118,4 +123,147 @@ void ps2xDothackVu0SelfTest(uint8_t *rdram, PS2Runtime *runtime)
         }
         std::fprintf(stderr, "[vu0test] %-24s %s\n", e.name, bad ? "DIFFERS" : "same");
     }
+}
+
+
+// PS2X_VU0_LIVECMP=1: during play, Normalize / InnerProduct / OuterProduct / NormalLightMatrix / CameraMatrix also run
+// the stub on the same input and log differences with the caller's return address (first 60).
+namespace
+{
+    using Fn = void (*)(uint8_t *, R5900Context *, PS2Runtime *);
+    struct Live { uint32_t addr; const char *name; Fn stub; Fn real; uint32_t outBytes; };
+    Live g_live[] = {
+        {0x110728u, "Normalize", &ps2_stubs::sceVu0Normalize, &sceVu0Normalize_0x110728, 16u},
+        {0x110700u, "InnerProduct", &ps2_stubs::sceVu0InnerProduct, &sceVu0InnerProduct_0x110700, 0u},
+        {0x1106e0u, "OuterProduct", &ps2_stubs::sceVu0OuterProduct, &sceVu0OuterProduct_0x1106e0, 16u},
+        {0x110d50u, "NormalLightMatrix", &ps2_stubs::sceVu0NormalLightMatrix, &sceVu0NormalLightMatrix_0x110d50, 64u},
+        {0x110ca0u, "CameraMatrix", &ps2_stubs::sceVu0CameraMatrix, &sceVu0CameraMatrix_0x110ca0, 64u},
+    };
+    std::atomic<int> g_liveReports{0};
+    template <int I>
+    void liveCmp(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        Live &l = g_live[I];
+        const uint32_t dst = GPR_U32(ctx, 4) & 0x01FFFFFFu;
+        const uint32_t ra = GPR_U32(ctx, 31);
+        uint8_t before[64], stubOut[64];
+        float in1[4], in2[4];
+        std::memcpy(in1, rdram + (GPR_U32(ctx, 5) & 0x01FFFFFFu), 16);
+        std::memcpy(in2, rdram + (GPR_U32(ctx, 6) & 0x01FFFFFFu), 16);
+        if (l.outBytes)
+            std::memcpy(before, rdram + dst, l.outBytes);
+        R5900Context copy = *ctx;
+        l.stub(rdram, &copy, runtime);
+        const float stubF0 = copy.f[0];
+        if (l.outBytes)
+        {
+            std::memcpy(stubOut, rdram + dst, l.outBytes);
+            std::memcpy(rdram + dst, before, l.outBytes);
+        }
+        if (l.outBytes == 0u)
+            std::memcpy(in1, rdram + (GPR_U32(ctx, 4) & 0x01FFFFFFu), 16), std::memcpy(in2, rdram + (GPR_U32(ctx, 5) & 0x01FFFFFFu), 16);
+        l.real(rdram, ctx, runtime);
+        bool differ = false;
+        if (l.outBytes)
+        {
+            for (uint32_t i = 0; i < l.outBytes; i += 4)
+            {
+                float a, b;
+                std::memcpy(&a, stubOut + i, 4);
+                std::memcpy(&b, rdram + dst + i, 4);
+                if (!(a == b || std::fabs(a - b) <= 1e-4f * std::max(1.0f, std::fabs(b))))
+                    differ = true;
+            }
+        }
+        else if (!(stubF0 == ctx->f[0] || std::fabs(stubF0 - ctx->f[0]) <= 1e-4f * std::max(1.0f, std::fabs(ctx->f[0]))))
+            differ = true;
+        if (differ && g_liveReports.fetch_add(1) < 60)
+        {
+            float o[4] = {};
+            if (l.outBytes)
+                std::memcpy(o, rdram + dst, 16);
+            float so[4] = {};
+            if (l.outBytes)
+                std::memcpy(so, stubOut, 16);
+            std::fprintf(stderr, "[vu0live] %s ra=%x in=(%g %g %g %g) in2=(%g %g %g %g) real=(%g %g %g %g) stub=(%g %g %g %g) f0 real=%g stub=%g\n",
+                         l.name, ra, in1[0], in1[1], in1[2], in1[3], in2[0], in2[1], in2[2], in2[3], o[0], o[1], o[2], o[3],
+                         so[0], so[1], so[2], so[3], ctx->f[0], stubF0);
+        }
+    }
+}
+
+void ps2xDothackVu0LiveCompare(PS2Runtime &runtime)
+{
+    runtime.replaceFunction(g_live[0].addr, &liveCmp<0>);
+    runtime.replaceFunction(g_live[1].addr, &liveCmp<1>);
+    runtime.replaceFunction(g_live[2].addr, &liveCmp<2>);
+    runtime.replaceFunction(g_live[3].addr, &liveCmp<3>);
+    runtime.replaceFunction(g_live[4].addr, &liveCmp<4>);
+}
+
+
+// PS2X_VU0_STUB=<names|all>: put the hand-written stubs back for the listed libvu0 functions (comma separated, without the
+// sceVu0 prefix, e.g. "Normalize,RotMatrixX"; "rot" = every rotation function, "all" = all of them), to find which one
+// changes the game's behaviour.
+void ps2xDothackVu0StubSelect(PS2Runtime &runtime)
+{
+    const char *spec = std::getenv("PS2X_VU0_STUB");
+    if (!spec || !*spec)
+        return;
+    struct Entry { const char *name; uint32_t addr; void (*stub)(uint8_t *, R5900Context *, PS2Runtime *); };
+    static const Entry entries[] = {
+        {"AddVector", 0x110888, &ps2_stubs::sceVu0AddVector},
+        {"ApplyMatrix", 0x110668, &ps2_stubs::sceVu0ApplyMatrix},
+        {"CameraMatrix", 0x110ca0, &ps2_stubs::sceVu0CameraMatrix},
+        {"ClampVector", 0x110c78, &ps2_stubs::sceVu0ClampVector},
+        {"ClipAll", 0x1112c0, &ps2_stubs::sceVu0ClipAll},
+        {"ClipScreen3", 0x111260, &ps2_stubs::sceVu0ClipScreen3},
+        {"ClipScreen", 0x111218, &ps2_stubs::sceVu0ClipScreen},
+        {"CopyMatrix", 0x110928, &ps2_stubs::sceVu0CopyMatrix},
+        {"CopyVectorXYZ", 0x1111b0, &ps2_stubs::sceVu0CopyVectorXYZ},
+        {"CopyVector", 0x110918, &ps2_stubs::sceVu0CopyVector},
+        {"DivVectorXYZ", 0x110840, &ps2_stubs::sceVu0DivVectorXYZ},
+        {"DivVector", 0x110820, &ps2_stubs::sceVu0DivVector},
+        {"DropShadowMatrix", 0x110f80, &ps2_stubs::sceVu0DropShadowMatrix},
+        {"FTOI0Vector", 0x110960, &ps2_stubs::sceVu0FTOI0Vector},
+        {"FTOI4Vector", 0x110950, &ps2_stubs::sceVu0FTOI4Vector},
+        {"ITOF0Vector", 0x110980, &ps2_stubs::sceVu0ITOF0Vector},
+        {"ITOF4Vector", 0x110970, &ps2_stubs::sceVu0ITOF4Vector},
+        {"InnerProduct", 0x110700, &ps2_stubs::sceVu0InnerProduct},
+        {"InterVectorXYZ", 0x1111d0, &ps2_stubs::sceVu0InterVectorXYZ},
+        {"InterVector", 0x110860, &ps2_stubs::sceVu0InterVector},
+        {"InversMatrix", 0x1107b0, &ps2_stubs::sceVu0InversMatrix},
+        {"LightColorMatrix", 0x110e10, &ps2_stubs::sceVu0LightColorMatrix},
+        {"MulMatrix", 0x110698, &ps2_stubs::sceVu0MulMatrix},
+        {"MulVector", 0x1108b8, &ps2_stubs::sceVu0MulVector},
+        {"NormalLightMatrix", 0x110d50, &ps2_stubs::sceVu0NormalLightMatrix},
+        {"Normalize", 0x110728, &ps2_stubs::sceVu0Normalize},
+        {"OuterProduct", 0x1106e0, &ps2_stubs::sceVu0OuterProduct},
+        {"RotMatrixX", 0x110ad8, &ps2_stubs::sceVu0RotMatrixX},
+        {"RotMatrixY", 0x110b80, &ps2_stubs::sceVu0RotMatrixY},
+        {"RotMatrixZ", 0x110a30, &ps2_stubs::sceVu0RotMatrixZ},
+        {"RotMatrix", 0x110c28, &ps2_stubs::sceVu0RotMatrix},
+        {"RotTransPersN", 0x111110, &ps2_stubs::sceVu0RotTransPersN},
+        {"RotTransPers", 0x111168, &ps2_stubs::sceVu0RotTransPers},
+        {"ScaleVectorXYZ", 0x111200, &ps2_stubs::sceVu0ScaleVectorXYZ},
+        {"ScaleVector", 0x1108d0, &ps2_stubs::sceVu0ScaleVector},
+        {"SubVector", 0x1108a0, &ps2_stubs::sceVu0SubVector},
+        {"TransMatrix", 0x1108e8, &ps2_stubs::sceVu0TransMatrix},
+        {"TransposeMatrix", 0x110768, &ps2_stubs::sceVu0TransposeMatrix},
+        {"UnitMatrix", 0x110990, &ps2_stubs::sceVu0UnitMatrix},
+        {"ViewScreenMatrix", 0x110e78, &ps2_stubs::sceVu0ViewScreenMatrix},
+    };
+    const std::string list = std::string(",") + spec + ",";
+    int count = 0;
+    for (const Entry &e : entries)
+    {
+        const std::string key = std::string(",") + e.name + ",";
+        const bool rot = std::strncmp(e.name, "RotMatrix", 9) == 0;
+        if (list.find(",all,") != std::string::npos || list.find(key) != std::string::npos || (rot && list.find(",rot,") != std::string::npos))
+        {
+            runtime.replaceFunction(e.addr, e.stub);
+            ++count;
+        }
+    }
+    std::fprintf(stderr, "[vu0] %d libvu0 functions back on the hand-written stubs (%s)\n", count, spec);
 }
