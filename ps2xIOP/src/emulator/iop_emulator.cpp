@@ -162,6 +162,7 @@ namespace ps2x::iop::detail
             nextModuleId = 1;
             moduleCursor = kModuleLoadBase;
             totalCycles = 0;
+            idealCycles = 0;
             memory.setCycleCounter(&totalCycles);
             totalInstructions = 0;
             eeCycleCarry = 0;
@@ -860,6 +861,40 @@ namespace ps2x::iop::detail
 
         void runCycles(uint64_t cycles) noexcept
         {
+            // LOCAL PATCH: the IOP clock ran ahead of the time it was given. Each call overshoots its target (the last CPU
+            // slice, a critical section, HLE routines that charge cycles, the wait hook that skips to the next DMA
+            // completion), and with the many small calls of a fast host (the movie player polls the IOP constantly) that
+            // came to ~17%: the SPU2 mixed 56k samples a second for 48k played, the output ring overflowed and dropped
+            // pieces (the crackle in the movies). Now the time given is kept as a clock of its own (idealCycles); a call
+            // runs up to it, but always at least 1/8 of its cycles so the IOP never stops, and the lead is kept under
+            // 250 ms. PS2X_IOP_EXACT_CLOCK=0 turns this off.
+            static const bool s_exact = []() { const char *e = std::getenv("PS2X_IOP_EXACT_CLOCK"); return !(e && e[0] == '0'); }();
+            static const bool s_trace = std::getenv("PS2X_IOP_CLOCK_TRACE") != nullptr;
+            idealCycles += cycles;
+            constexpr uint64_t kMaxLead = 36864000ull / 4u;
+            if (totalCycles > idealCycles + kMaxLead)
+                idealCycles = totalCycles - kMaxLead;
+            else if (idealCycles > totalCycles + 36864000ull) // far behind (should not happen): do not owe a burst
+                idealCycles = totalCycles + cycles;
+            uint64_t runFor = cycles;
+            if (s_exact)
+                runFor = std::max<uint64_t>(idealCycles > totalCycles ? idealCycles - totalCycles : 0u, std::max<uint64_t>(1u, cycles / 8u));
+            if (s_trace)
+            {
+                static auto s_last = std::chrono::steady_clock::now();
+                static uint64_t s_given = 0u, s_startTotal = totalCycles;
+                s_given += cycles;
+                const auto now = std::chrono::steady_clock::now();
+                if (now - s_last >= std::chrono::seconds(1))
+                {
+                    std::fprintf(stderr, "[iop-clock] given=%llu advanced=%llu lead=%lld\n", (unsigned long long)s_given,
+                                 (unsigned long long)(totalCycles - s_startTotal), (long long)(totalCycles - idealCycles));
+                    s_given = 0u;
+                    s_startTotal = totalCycles;
+                    s_last = now;
+                }
+            }
+            cycles = runFor;
             try
             {
                 const uint64_t target = totalCycles + cycles;
@@ -1053,6 +1088,7 @@ namespace ps2x::iop::detail
         uint32_t nextModuleId = 1;
         uint32_t moduleCursor = kModuleLoadBase;
         uint64_t totalCycles = 0;
+        uint64_t idealCycles = 0; // see runCycles
         uint64_t totalInstructions = 0;
         uint64_t eeCycleCarry = 0;
 
