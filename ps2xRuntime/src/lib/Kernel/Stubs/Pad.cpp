@@ -365,8 +365,8 @@ namespace ps2_stubs
 
             setButton(state, kPadBtnL1, IsKeyDown(KEY_Q));
             setButton(state, kPadBtnR1, IsKeyDown(KEY_E));
-            setButton(state, kPadBtnL2, IsKeyDown(KEY_ONE));
-            setButton(state, kPadBtnR2, IsKeyDown(KEY_THREE));
+            setButton(state, kPadBtnL2, IsKeyDown(KEY_ONE) || IsKeyDown(KEY_F));
+            setButton(state, kPadBtnR2, IsKeyDown(KEY_THREE) || IsKeyDown(KEY_R));
 
             // Not while Alt is held: Alt+Enter is the window shortcut (ps2_runtime.cpp).
             setButton(state, kPadBtnStart, IsKeyDown(KEY_ENTER) && !IsKeyDown(KEY_LEFT_ALT) && !IsKeyDown(KEY_RIGHT_ALT));
