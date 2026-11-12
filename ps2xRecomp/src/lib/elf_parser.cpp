@@ -973,6 +973,8 @@ namespace
             const TrackedGprState state = worklist.back();
             worklist.pop_back();
 
+            if (visited.size() > 200000u) // bounded: this search used to grow past several GB
+                return false;
             const uint64_t visitKey = (static_cast<uint64_t>(state.offset) << 32u) | state.trackedGprs;
             if (!visited.insert(visitKey).second)
             {
@@ -1286,6 +1288,8 @@ namespace
                     const TrackedGprState state = worklist.back();
                     worklist.pop_back();
 
+                    if (visited.size() > 200000u) // bounded: this search used to grow past several GB
+                        break;
                     const uint64_t visitKey = (static_cast<uint64_t>(state.offset) << 32u) | state.trackedGprs;
                     if (!visited.insert(visitKey).second)
                     {
