@@ -177,17 +177,17 @@ namespace ps2recomp
 
     std::string CodeGenerator::translateVU_VCALLMSR(const Instruction &inst)
     {
-        // VCALLMSR calls a VU0 microprogram at address stored in integer register
-        uint8_t vis_reg_idx = inst.rd; // Source integer register (vis)
-
-        return fmt::format(
-            "{{ "
-            "    uint16_t instr_index = ctx->vi[{}] & 0x1FF; "             // Get instruction index from VI[IS], mask to 9 bits
-            "    uint32_t target_byte_addr = (uint32_t)instr_index << 3; " // Convert to byte address
-            "    ctx->vu0_pc = target_byte_addr; "
-            "    runtime->vu0StartMicroProgram(rdram, ctx, target_byte_addr); "
-            "}}",
-            vis_reg_idx);
+        // VCALLMSR calls the VU0 microprogram at CMSAR0 (control register 27, set with CTC2; in 64-bit units).
+        // LOCAL FIX: this read ctx->vi[27], past the end of the 16 VI registers (it was always 0), so every VCALLMSR
+        // ran the program at address 0: .hack's model bounding-box test ran the shadow test instead, and models that
+        // cross the near plane were drawn without the VU1 culling path (stretched triangles at the crystal).
+        (void)inst;
+        return "{ "
+               "    uint16_t instr_index = ctx->vu0_cmsar0 & 0x1FF; "
+               "    uint32_t target_byte_addr = (uint32_t)instr_index << 3; "
+               "    ctx->vu0_pc = target_byte_addr; "
+               "    runtime->vu0StartMicroProgram(rdram, ctx, target_byte_addr); "
+               "}";
     }
 
     // VU0 R is a 23-bit LFSR held as a float in [1, 2): 0x3F800000 | mantissa.

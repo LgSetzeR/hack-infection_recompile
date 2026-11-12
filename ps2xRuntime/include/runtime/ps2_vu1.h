@@ -48,6 +48,7 @@ struct VU1State
 class VU1Interpreter
 {
 public:
+    void setGifCapture(std::vector<uint8_t> *capture) { m_gifCapture = capture; } // LOCAL DEBUG (bench dump)
     enum class Unit : uint8_t
     {
         VU0,

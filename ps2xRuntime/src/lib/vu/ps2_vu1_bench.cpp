@@ -361,9 +361,24 @@ namespace ps2x
         // Pass 1: results and checksum (identical in every mode if the translation is exact).
         uint64_t total = 1469598103934665603ull;
         uint64_t cycles1 = 0;
+        std::vector<uint8_t> gifPackets;
+        const char *benchDumpDir = std::getenv("PS2X_VU1_BENCH_DUMP");
         for (const Run &run : runs)
         {
+            gifPackets.clear();
+            vu1.setGifCapture(benchDumpDir ? &gifPackets : nullptr);
             const uint64_t c = replay(run);
+            vu1.setGifCapture(nullptr);
+            if (benchDumpDir)
+            {
+                static int s_gifIndex = 0;
+                const std::string path = std::string(benchDumpDir) + "/gif_" + std::to_string(s_gifIndex++) + ".bin";
+                if (std::FILE *file = std::fopen(path.c_str(), "wb"))
+                {
+                    std::fwrite(gifPackets.data(), 1, gifPackets.size(), file);
+                    std::fclose(file);
+                }
+            }
             cycles1 += c;
             total = fnv(total, &c, sizeof(c));
             const uint64_t sum = checksum(vu1.state(), mem.getVU1Data(), PS2_VU1_DATA_SIZE);

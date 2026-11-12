@@ -954,4 +954,45 @@ static inline void Ps2SetGprLow64(R5900Context *ctx, int reg, __m128i new_low)
             ctx_ptr->r[reg_idx] = (val);   \
     } while (0)
 
+// LOCAL FIX: the R5900 HI and LO registers are 128 bits wide (ctx->lo / ctx->hi hold bits 0-63, ctx->lo1 / ctx->hi1 bits
+// 64-127, the same halves MULT1/DIV1 use). The halfword multiply(-add) instructions keep eight separate 32-bit sums in them
+// and return four of them; the old code added all products into one 64-bit number (.hack's ccMorpher::Modify, the face
+// and body morphs, came out wrong: the stretched polygons at the crystal and the broken mouth).
+//   PMULTH/PMADDH/PMSUBH: LO.w0 (+/-)= a0*b0, LO.w1 = a1*b1, HI.w0 = a2*b2, HI.w1 = a3*b3,
+//                          LO.w2 = a4*b4, LO.w3 = a5*b5, HI.w2 = a6*b6, HI.w3 = a7*b7;  rd = (LO.w0, HI.w0, LO.w2, HI.w2)
+static inline __m128i ps2_pmulth_family(R5900Context *ctx, __m128i rs, __m128i rt, int mode /* 0 mult, 1 add, -1 sub */)
+{
+    alignas(16) int16_t a[8];
+    alignas(16) int16_t b[8];
+    _mm_store_si128(reinterpret_cast<__m128i *>(a), rs);
+    _mm_store_si128(reinterpret_cast<__m128i *>(b), rt);
+    uint32_t lo[4] = {static_cast<uint32_t>(ctx->lo), static_cast<uint32_t>(ctx->lo >> 32),
+                      static_cast<uint32_t>(ctx->lo1), static_cast<uint32_t>(ctx->lo1 >> 32)};
+    uint32_t hi[4] = {static_cast<uint32_t>(ctx->hi), static_cast<uint32_t>(ctx->hi >> 32),
+                      static_cast<uint32_t>(ctx->hi1), static_cast<uint32_t>(ctx->hi1 >> 32)};
+    uint32_t *dst[8] = {&lo[0], &lo[1], &hi[0], &hi[1], &lo[2], &lo[3], &hi[2], &hi[3]};
+    for (int i = 0; i < 8; ++i)
+    {
+        const uint32_t p = static_cast<uint32_t>(static_cast<int32_t>(a[i]) * static_cast<int32_t>(b[i]));
+        *dst[i] = mode == 0 ? p : (mode > 0 ? *dst[i] + p : *dst[i] - p);
+    }
+    ctx->lo = static_cast<uint64_t>(lo[0]) | (static_cast<uint64_t>(lo[1]) << 32);
+    ctx->lo1 = static_cast<uint64_t>(lo[2]) | (static_cast<uint64_t>(lo[3]) << 32);
+    ctx->hi = static_cast<uint64_t>(hi[0]) | (static_cast<uint64_t>(hi[1]) << 32);
+    ctx->hi1 = static_cast<uint64_t>(hi[2]) | (static_cast<uint64_t>(hi[3]) << 32);
+    return _mm_set_epi32(static_cast<int>(hi[2]), static_cast<int>(lo[2]), static_cast<int>(hi[0]), static_cast<int>(lo[0]));
+}
+
+static inline void ps2_pmthi(R5900Context *ctx, __m128i v)
+{
+    ctx->hi = static_cast<uint64_t>(_mm_cvtsi128_si64(v));
+    ctx->hi1 = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(v, 8)));
+}
+
+static inline void ps2_pmtlo(R5900Context *ctx, __m128i v)
+{
+    ctx->lo = static_cast<uint64_t>(_mm_cvtsi128_si64(v));
+    ctx->lo1 = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(v, 8)));
+}
+
 #endif // PS2_RUNTIME_MACROS_H

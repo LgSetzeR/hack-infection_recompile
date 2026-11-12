@@ -1990,6 +1990,14 @@ void VU1Interpreter::recordRun(uint32_t kind, uint32_t startPC, uint32_t top, ui
     static const long long s_fromTick = []() { const char *e = std::getenv("PS2X_VU1_RECORD_TICK"); return e ? std::atoll(e) : -1ll; }();
     if (s_fromTick >= 0 && (!g_ps2Vu1RecordTickSource || static_cast<long long>(g_ps2Vu1RecordTickSource->load(std::memory_order_relaxed)) < s_fromTick))
         return;
+    static const long s_vf16z = []() { const char *e = std::getenv("PS2X_VU1_RECORD_VF16Z"); return e ? std::strtol(e, nullptr, 0) : -1l; }();
+    if (s_vf16z >= 0)
+    {
+        uint32_t z;
+        std::memcpy(&z, &m_state.vf[16][2], 4);
+        if (z != static_cast<uint32_t>(s_vf16z) || (startPC != 0xa08u && startPC != 0xa40u))
+            return;
+    }
     if (kind == 1u && (pipelinesPending() || m_state.branchPending || m_state.ebit || m_state.haltAfterDelaySlot))
         return;
     static uint64_t s_runCount[2] = {0, 0};
@@ -2027,6 +2035,9 @@ void VU1Interpreter::recordRun(uint32_t kind, uint32_t startPC, uint32_t top, ui
         std::fwrite(vuCode, 1, codeSize, file);
         std::fwrite(vuData, 1, dataSize, file);
         std::fclose(file);
+        static const bool s_note = std::getenv("PS2X_VU1_RECORD_NOTE") != nullptr;
+        if (s_note)
+            std::fprintf(stderr, "[vu1-rec] run_%u pc=0x%x\n", s_saved, startPC);
         ++s_saved;
     }
 }

@@ -1,3 +1,4 @@
+#include <map>
 #include "ps2_runtime.h"
 #include "ps2_log.h"
 #include "ps2_stubs.h"
@@ -1142,7 +1143,13 @@ static void CaptureOnHotkey(uint64_t currentTick, const uint8_t *rgba, uint32_t 
         padCombo = now && !s_prev;
         s_prev = now;
     }
-    if ((!IsKeyPressed(KEY_F9) && !padCombo) || width == 0u || height == 0u)
+    // LOCAL DEBUG: PS2X_F9_AT_TICK=<vsync tick> presses F9 once at that tick (headless captures).
+    static const long long s_f9At = []() { const char *e = std::getenv("PS2X_F9_AT_TICK"); return e ? std::atoll(e) : -1ll; }();
+    static bool s_f9AtDone = false;
+    const bool autoF9 = s_f9At >= 0 && !s_f9AtDone && static_cast<long long>(currentTick) >= s_f9At;
+    if (autoF9)
+        s_f9AtDone = true;
+    if ((!IsKeyPressed(KEY_F9) && !padCombo && !autoF9) || width == 0u || height == 0u)
         return;
     std::error_code ec;
     std::filesystem::create_directories("captures", ec);
@@ -2797,6 +2804,28 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
                   m_gs, &m_memory,
                   startPC, 0u, ctx->vu0_itop, 4096);
     copyVu0StateToContext(m_vu0.state(), ctx);
+    // LOCAL DEBUG: PS2X_VU0_MICRO_TRACE=1 logs the first runs of each VU0 micro program start address.
+    static const bool s_trace = std::getenv("PS2X_VU0_MICRO_TRACE") != nullptr;
+    if (s_trace)
+    {
+        static std::map<uint32_t, uint32_t> s_seen;
+        if (s_seen[startPC]++ < 4u)
+        {
+            if (std::FILE *f = std::fopen("vu0code.bin", "wb")) { std::fwrite(vu0Code, 1, PS2_VU0_CODE_SIZE, f); std::fwrite(vu0Data, 1, PS2_VU0_DATA_SIZE, f); std::fclose(f); }
+            uint32_t w[8];
+            std::memcpy(w, vu0Code + startPC, sizeof(w));
+            for (int r : {1, 2, 3, 4, 13, 14, 15, 16, 18, 19, 20})
+            {
+                float v[4];
+                std::memcpy(v, &m_vu0.state().vf[r], sizeof(v));
+                std::fprintf(stderr, "[vu0-micro]   vf%d %.9g %.9g %.9g %.9g\n", r, v[0], v[1], v[2], v[3]);
+            }
+            std::fprintf(stderr, "[vu0-micro]   vi9=%x vi10=%x vi11=%x vi12=%x\n", m_vu0.state().vi[9], m_vu0.state().vi[10], m_vu0.state().vi[11], m_vu0.state().vi[12]);
+            std::fprintf(stderr, "[vu0-micro] start=0x%x code %08x %08x %08x %08x %08x %08x vi1=%u cycles=%llu caller=0x%x\n",
+                         startPC, w[1], w[0], w[3], w[2], w[5], w[4], ctx->vi[1],
+                         static_cast<unsigned long long>(m_vu0.state().cycles), ctx->pc);
+        }
+    }
 }
 
 void PS2Runtime::vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
