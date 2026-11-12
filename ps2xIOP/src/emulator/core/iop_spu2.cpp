@@ -1,3 +1,4 @@
+#include <chrono>
 #include "iop_spu2.h"
 #include "iop_spu2_gauss.h"
 #include "../spu2pcsx2/spu2_pcsx2.h"
@@ -789,9 +790,9 @@ namespace ps2x::iop::detail
     {
         static const bool s_dmaTrace = std::getenv("PS2X_SPU2_DMA_TRACE") != nullptr;
         static unsigned s_dmaCount = 0;
-        if (s_dmaTrace && s_dmaCount++ < 4000u)
+        if (s_dmaTrace && s_dmaCount++ < 40000u)
         {
-            std::fprintf(stderr, "[spu2-dma] core%u madr=%06x bcr=%08x chcr=%08x\n", core, madr, bcr, chcr);
+            std::fprintf(stderr, "[spu2-dma] ms=%lld core%u madr=%06x bcr=%08x chcr=%08x\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() % 100000000ll), core, madr, bcr, chcr);
             // PS2X_SPU2_DMA_DUMP=<file>: the bytes of every core-0 transfer (streamed PCM), for offline analysis.
             static FILE *s_dump = []() -> FILE * { const char *p = std::getenv("PS2X_SPU2_DMA_DUMP"); return p ? std::fopen(p, "wb") : nullptr; }();
             const uint32_t bytes = (bcr >> 16) * (bcr & 0xFFFFu) * 4u;

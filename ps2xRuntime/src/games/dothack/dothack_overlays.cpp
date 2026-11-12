@@ -24,6 +24,8 @@ void ps2xRegisterOverlay_demo(PS2Runtime &runtime);
 void ps2xRegisterOverlay_desktop(PS2Runtime &runtime);
 void ps2xRegisterOverlay_toppage(PS2Runtime &runtime);
 
+#include <atomic>
+extern std::atomic<bool> g_ps2Vu1RecordArmed; // ps2_vu1_core.cpp (LOCAL DEBUG)
 namespace
 {
     constexpr uint32_t kOverlayBase = 0x00400800u;
@@ -182,7 +184,7 @@ namespace
         if (s_out)
         {
             const uint32_t src = GPR_U32(ctx, 4), size = GPR_U32(ctx, 6);
-            std::fprintf(stderr, "[pcm] TransToIOP ee=%x iop=%x size=%x wait=%u\n", src, GPR_U32(ctx, 5), size, GPR_U32(ctx, 7));
+            std::fprintf(stderr, "[pcm] t=%llu TransToIOP ee=%x iop=%x size=%x wait=%u\n", static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()), src, GPR_U32(ctx, 5), size, GPR_U32(ctx, 7));
             if (size <= 0x10000u)
             {
                 std::fwrite(rdram + (src & 0x01FFFFFFu), 1, size, s_out);
@@ -255,7 +257,7 @@ namespace
         runtime.unregisterFunctionRange(kOverlayBase, kOverlayEnd);
         switch (kind)
         {
-        case 1: ps2xRegisterOverlay_gcmn(runtime); break;
+        case 1: ps2xRegisterOverlay_gcmn(runtime); g_ps2Vu1RecordArmed.store(true); break; // LOCAL DEBUG arm
         case 2:
             ps2xRegisterOverlay_demo(runtime);
             installDemoHooks(runtime);

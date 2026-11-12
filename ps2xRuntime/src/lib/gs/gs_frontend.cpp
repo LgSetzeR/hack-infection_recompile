@@ -20,6 +20,7 @@
 
 // LOCAL PATCH: armed by the F9 hotkey (ps2_runtime.cpp): the draw trace runs for the next 3 VSyncs.
 std::atomic<long long> g_ps2CaptureTraceTick{-1};
+extern std::atomic<bool> g_ps2Vu1RecordArmed; // ps2_vu1_core.cpp (LOCAL DEBUG)
 // LOCAL DEBUG: F6 cycles this (ps2_runtime.cpp) to compare speeds in place: bit 0 = VU1 runs on the VIF1 thread (no
 // workers), bit 1 = the GS worker rasterises every list itself (no band threads).
 std::atomic<int> g_ps2PerfTestMode{0};
@@ -659,6 +660,34 @@ void GS::latchPresentationOnDisplaySwap()
     const uint64_t dispfb2 = m_privRegs->dispfb2;
     const uint64_t previous1 = m_lastSwapDispfb1.exchange(dispfb1);
     const uint64_t previous2 = m_lastSwapDispfb2.exchange(dispfb2);
+    // LOCAL DEBUG: PS2X_GS_VRAM_AT_ARM=<file>:<ticks> saves the whole graphics memory once, <ticks> VSyncs after a game hook
+    // armed the recording (g_ps2Vu1RecordArmed), with the tick in the log.
+    {
+        static const char *s_spec = std::getenv("PS2X_GS_VRAM_AT_ARM");
+        static long long s_armTick = -1;
+        static bool s_done = false;
+        if (s_spec && !s_done && g_ps2Vu1RecordArmed.load(std::memory_order_relaxed))
+        {
+            const long long tick = static_cast<long long>(m_privRegs->vsyncTick.load());
+            if (s_armTick < 0)
+                s_armTick = tick;
+            std::string spec(s_spec);
+            const size_t colon = spec.rfind(':');
+            const long long delta = colon == std::string::npos ? 0 : std::atoll(spec.c_str() + colon + 1);
+            if (tick >= s_armTick + delta && m_backend)
+            {
+                s_done = true;
+                m_backend->Flush();
+                m_backend->Sync(GSSyncReason::DebugReadback);
+                if (FILE *f = std::fopen(spec.substr(0, colon).c_str(), "wb"))
+                {
+                    std::fwrite(m_localMemoryStorage, 1, m_localMemorySize, f);
+                    std::fclose(f);
+                }
+                std::fprintf(stderr, "[gs] VRAM saved at tick %lld (armed at %lld)\n", tick, s_armTick);
+            }
+        }
+    }
     // LOCAL PATCH: PS2X_PRESENT_LOG=1 prints, per presented vsync, the display buffers, the draw buffers and the interval,
     // to show whether the game flips its display buffer and whether it draws into the one being shown.
     static const bool presentLog = std::getenv("PS2X_PRESENT_LOG") != nullptr;

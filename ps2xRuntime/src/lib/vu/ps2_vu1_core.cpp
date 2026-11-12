@@ -1956,6 +1956,8 @@ void VU1Interpreter::reportReservedInstruction(bool upper, uint32_t instruction)
 extern std::atomic<long long> g_ps2CaptureTraceTick; // gs_frontend.cpp (F9 capture)
 extern std::atomic<int> g_ps2PerfTestMode;           // gs_frontend.cpp (F6: bit 0 VU1 runs inline, bit 1 GS draws inline)
 
+static const std::atomic<uint64_t> *g_ps2Vu1RecordTickSource = nullptr; // LOCAL DEBUG
+std::atomic<bool> g_ps2Vu1RecordArmed{false}; // LOCAL DEBUG: PS2X_VU1_RECORD_ARM=1 records only once a game hook sets this
 void VU1Interpreter::recordRun(uint32_t kind, uint32_t startPC, uint32_t top, uint32_t itop, uint32_t maxCycles,
                                const uint8_t *vuCode, uint32_t codeSize, const uint8_t *vuData, uint32_t dataSize)
 {
@@ -1980,6 +1982,13 @@ void VU1Interpreter::recordRun(uint32_t kind, uint32_t startPC, uint32_t top, ui
         return c;
     }();
     if (s_record.dir.empty())
+        return;
+    static const bool s_needArm = std::getenv("PS2X_VU1_RECORD_ARM") != nullptr;
+    if (s_needArm && !g_ps2Vu1RecordArmed.load(std::memory_order_relaxed))
+        return;
+    // PS2X_VU1_RECORD_TICK=<vsync>: record nothing before that VSync tick (the count/skip then start from there).
+    static const long long s_fromTick = []() { const char *e = std::getenv("PS2X_VU1_RECORD_TICK"); return e ? std::atoll(e) : -1ll; }();
+    if (s_fromTick >= 0 && (!g_ps2Vu1RecordTickSource || static_cast<long long>(g_ps2Vu1RecordTickSource->load(std::memory_order_relaxed)) < s_fromTick))
         return;
     if (kind == 1u && (pipelinesPending() || m_state.branchPending || m_state.ebit || m_state.haltAfterDelaySlot))
         return;
@@ -2031,6 +2040,8 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     g_vu1Why.execCalls.fetch_add(1, std::memory_order_relaxed);
     if (m_unit == Unit::VU1 && memory && !vu1CaptureDir().empty())
         captureVu1Program(vuCode, codeSize, memory->getVU1CodeGeneration(), startPC & microAddressMask());
+    if (memory && !g_ps2Vu1RecordTickSource)
+        g_ps2Vu1RecordTickSource = &memory->gs().vsyncTick;
     if (m_unit == Unit::VU1)
         recordRun(0u, startPC, top, itop, maxCycles, vuCode, codeSize, vuData, dataSize);
     const bool vu1Inline = (g_ps2PerfTestMode.load(std::memory_order_relaxed) & 1) != 0;
