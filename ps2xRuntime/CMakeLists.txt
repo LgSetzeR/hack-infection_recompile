@@ -605,6 +605,14 @@ if(PS2X_PGS_DIR AND NOT PS2X_IS_VITA AND NOT APPLE)
             if(_ps2x_rev EQUAL 0)
                 set(_ps2x_pgs_patched ON)
             else()
+                # An older version of the patch may be applied: put the checkout back as it came, then apply this one.
+                execute_process(COMMAND "${GIT_EXECUTABLE}" apply --check --ignore-whitespace "${_ps2x_pgs_patch}"
+                                WORKING_DIRECTORY "${PS2X_PGS_DIR}" RESULT_VARIABLE _ps2x_fits OUTPUT_QUIET ERROR_QUIET)
+                if(NOT _ps2x_fits EQUAL 0 AND EXISTS "${PS2X_PGS_DIR}/gs/shaders/texture_upscale.comp")
+                    message(STATUS "[pgs] replacing an older version of ${_ps2x_pgs_patch}")
+                    execute_process(COMMAND "${GIT_EXECUTABLE}" checkout -- gs WORKING_DIRECTORY "${PS2X_PGS_DIR}" OUTPUT_QUIET ERROR_QUIET)
+                    file(REMOVE "${PS2X_PGS_DIR}/gs/shaders/texture_upscale.comp" "${PS2X_PGS_DIR}/gs/shaders/texture_upscale_spv.h")
+                endif()
                 execute_process(COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace "${_ps2x_pgs_patch}"
                                 WORKING_DIRECTORY "${PS2X_PGS_DIR}" RESULT_VARIABLE _ps2x_app OUTPUT_QUIET ERROR_VARIABLE _ps2x_err)
                 if(_ps2x_app EQUAL 0)

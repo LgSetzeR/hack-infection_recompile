@@ -95,6 +95,13 @@ namespace ps2x::pgs
             uint32_t frameHeight = 0;
             bool frameField = false;
             bool frameFresh = false;
+            // LOCAL PATCH: the Z buffer read for the window's ambient occlusion, in flight (readDepthLocked).
+            struct DepthRead
+            {
+                bool pending = false;
+                uint64_t timeline = 0;
+                uint32_t zbp = 0, zpsm = 0, fbw = 0, width = 0, height = 0;
+            } depthRead;
         };
 
         // Never destroyed: emulation threads may still send packets while the process exits.
@@ -351,29 +358,15 @@ namespace ps2x::pgs
     // LOCAL PATCH: the GS Z buffer of the scanned-out picture for the window's ambient occlusion (settings
     // video.postfx_ssao): the Z buffer the game last set (ZBUF_1), over the displayed rectangle, as floats 0 (far) .. 1
     // (near). Reading VRAM waits for the GPU, so it is only done while the effect is on.
-    void readDepthLocked(State &s)
+    // Decodes the Z buffer at zbp (32-bit, 24-bit or 16-bit) from a host copy of VRAM into depth floats for the window.
+    void decodeDepth(const uint8_t *vram, uint32_t zbp, uint32_t zpsm, uint32_t fbw, uint32_t width, uint32_t height)
     {
         static constexpr uint8_t kBlockZ32[4][8] = {
             {24, 25, 28, 29, 8, 9, 12, 13}, {26, 27, 30, 31, 10, 11, 14, 15},
             {16, 17, 20, 21, 0, 1, 4, 5},   {18, 19, 22, 23, 2, 3, 6, 7}};
-        const auto &regs = s.gs.get_register_state();
-        const auto &zbuf = regs.ctx[0].zbuf.desc;
-        const uint32_t fbw = std::max<uint32_t>(1u, regs.ctx[0].frame.desc.FBW);
-        const uint32_t zpsm = zbuf.PSM | 0x30u;
-        const uint64_t display = s.regs->display2 ? s.regs->display2 : s.regs->display1;
-        uint32_t width = static_cast<uint32_t>((display >> 32) & 0xFFFu) + 1u;
-        uint32_t height = static_cast<uint32_t>((display >> 44) & 0x7FFu) + 1u;
-        width = std::min<uint32_t>(width, fbw * 64u);
-        height = std::min<uint32_t>(height, 1024u);
-        if (width < 16u || height < 16u)
-            return;
-        s.gs.flush();
-        const uint8_t *vram = static_cast<const uint8_t *>(s.gs.map_vram_read(0, 4u * 1024u * 1024u));
-        if (!vram)
-            return;
         thread_local std::vector<float> depth;
         depth.resize(size_t(width) * height);
-        const uint32_t base = zbuf.ZBP * 32u; // in blocks
+        const uint32_t base = zbp * 32u; // in blocks
         for (uint32_t y = 0; y < height; ++y)
         {
             for (uint32_t x = 0; x < width; ++x)
@@ -401,6 +394,55 @@ namespace ps2x::pgs
             }
         }
         ps2PostfxPutDepth(depth.data(), width, height);
+    }
+
+    void readDepthLocked(State &s)
+    {
+        const auto &regs = s.gs.get_register_state();
+        const auto &zbuf = regs.ctx[0].zbuf.desc;
+        const uint32_t fbw = std::max<uint32_t>(1u, regs.ctx[0].frame.desc.FBW);
+        const uint32_t zpsm = zbuf.PSM | 0x30u;
+        const uint64_t display = s.regs->display2 ? s.regs->display2 : s.regs->display1;
+        uint32_t width = static_cast<uint32_t>((display >> 32) & 0xFFFu) + 1u;
+        uint32_t height = static_cast<uint32_t>((display >> 44) & 0x7FFu) + 1u;
+        width = std::min<uint32_t>(width, fbw * 64u);
+        height = std::min<uint32_t>(height, 1024u);
+#ifdef PS2X_PGS_TEXTURE_UPSCALE_PATCH
+        // Without waiting for the GPU (that stalled this thread, and with it the game, every frame): ask for the copy now
+        // and decode it a frame or two later, when the GPU got there. Ambient occlusion lags the picture by that much.
+        State::DepthRead &read = s.depthRead;
+        if (read.pending)
+        {
+            const uint8_t *vram = static_cast<const uint8_t *>(s.gs.map_vram_read_if_ready(read.timeline));
+            if (!vram)
+                return;
+            read.pending = false;
+            decodeDepth(vram, read.zbp, read.zpsm, read.fbw, read.width, read.height);
+        }
+        if (width < 16u || height < 16u)
+            return;
+        // Only the Z buffer's pages: zbp counts 8 KiB pages, 32 lines per page row (64 for 16-bit Z).
+        const size_t offset = size_t(zbuf.ZBP) * 8192u;
+        const size_t pageRows = (height + 31u) / 32u;
+        const size_t size = std::min<size_t>(pageRows * fbw * 8192u, 4u * 1024u * 1024u - std::min<size_t>(offset, 4u * 1024u * 1024u));
+        if (size == 0u)
+            return;
+        read.timeline = s.gs.request_vram_read(offset, size);
+        read.zbp = zbuf.ZBP;
+        read.zpsm = zpsm;
+        read.fbw = fbw;
+        read.width = width;
+        read.height = height;
+        read.pending = true;
+#else
+        if (width < 16u || height < 16u)
+            return;
+        s.gs.flush();
+        const uint8_t *vram = static_cast<const uint8_t *>(s.gs.map_vram_read(0, 4u * 1024u * 1024u));
+        if (!vram)
+            return;
+        decodeDepth(vram, zbuf.ZBP, zpsm, fbw, width, height);
+#endif
     }
 
     bool active()

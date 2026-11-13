@@ -808,6 +808,12 @@ static void PerfWriteRow(double seconds, uint64_t tick, double presentFps, doubl
                  g_ps2AudioBuffered.load(std::memory_order_relaxed) / 48.0);
     auto waits = ps2x_takeVif1WaitAddresses();
     std::sort(waits.begin(), waits.end(), [](const Vif1WaitAddress &a, const Vif1WaitAddress &b) { return a.ns > b.ns; });
+    // LOCAL PATCH: the same in the log (PS2X_STATS_LOG): which register (or 0xFFFF00xx code path) made the game wait.
+    static const bool s_statsLog = std::getenv("PS2X_STATS_LOG") != nullptr;
+    if (s_statsLog)
+        for (size_t i = 0; i < waits.size() && i < 4u; ++i)
+            std::fprintf(stderr, "[wait]   %5.0f ms/s  at %08X (%llu times)\n", waits[i].ns / 1e6 / seconds, waits[i].address,
+                         static_cast<unsigned long long>(waits[i].count));
     for (size_t i = 0; i < 3u; ++i)
     {
         if (i < waits.size())
