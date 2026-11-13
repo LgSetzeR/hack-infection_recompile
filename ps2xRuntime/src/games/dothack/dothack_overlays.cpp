@@ -508,9 +508,20 @@ namespace
     // pixels stretched to 16:9 (the HUD is stretched with it, as with the PCSX2 patch).
     constexpr uint32_t kSetViewScreenClipMatrix = 0x00101F60u;
     PS2Runtime::RecompiledFunction g_origSetViewScreenClip = nullptr;
+    // ccAnm::Draw draws the 2D-looking interface (desktop panels, mail and dialogue windows, logos) through a ccView of
+    // its own. Widening that view moved the panels but not the text drawn over them, so it keeps the 4:3 view.
+    constexpr uint32_t kAnmDraw = 0x001524D0u;
+    PS2Runtime::RecompiledFunction g_origAnmDraw = nullptr;
+    thread_local int t_inAnmDraw = 0;
+    void hookAnmDraw(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ++t_inAnmDraw;
+        g_origAnmDraw(rdram, ctx, runtime);
+        --t_inAnmDraw;
+    }
     void hookSetViewScreenClip(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const float factor = ps2xWidescreenFactor();
+        const float factor = t_inAnmDraw > 0 ? 1.0f : ps2xWidescreenFactor();
         const uint32_t ra = GPR_U32(ctx, 31);
         const uint32_t viewClip = GPR_U32(ctx, 5), clipScreen = GPR_U32(ctx, 6);
         if (factor < 0.999f)
@@ -537,6 +548,12 @@ namespace
             {
                 g_origSetViewScreenClip = runtime.lookupFunction(kSetViewScreenClipMatrix);
                 runtime.replaceFunction(kSetViewScreenClipMatrix, &hookSetViewScreenClip);
+                if (!std::getenv("PS2X_WIDESCREEN_ANM"))
+                {
+                    g_origAnmDraw = runtime.lookupFunction(kAnmDraw);
+                    if (g_origAnmDraw)
+                        runtime.replaceFunction(kAnmDraw, &hookAnmDraw);
+                }
                 std::fprintf(stderr, "[dothack] widescreen: camera width x%.3f\n", 1.0f / ps2xWidescreenFactor());
                 // Frames with a 3D scene (VU1 XGKICK, PATH1) are shown wide; 2D screens (movies, the desktop, menus)
                 // stay 4:3 between bars. The HUD over the scene is left as drawn (stretched), as with PCSX2's patch.

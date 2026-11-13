@@ -1379,7 +1379,13 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     if ((address >= 0x10003000u && address < 0x10004000u) || (address >= 0x10008000u && address < 0x1000F000u))
         dmaTrace("wr %08x=%08x", address, value);
     // Starting another VIF1 transfer only queues it behind the ones in flight.
-    if (m_vif1Async && (vif1SyncAddress(address) || (isGsPrivReg(address) && !s_noGsPrivSync)) &&
+    // LOCAL PATCH: with fast completion the VIF1 channel's registers belong to this thread alone (the transfer was copied
+    // and completed when it was queued), so setting up the next one (MADR, QWC, TADR, ASR0/1, SADR) does not wait for
+    // the queue either. .hack waited a whole frame of VU1 work here once a frame (D1_QWC): 21 fps instead of 30 in
+    // heavy scenes, and the event voices starved. PS2X_VIF1_SETUP_SYNC=1 restores the wait.
+    static const bool s_setupSync = std::getenv("PS2X_VIF1_SETUP_SYNC") != nullptr;
+    const bool channelSetup = m_vif1FastComplete && !s_setupSync && address >= 0x10009010u && address < 0x10009090u;
+    if (m_vif1Async && !channelSetup && (vif1SyncAddress(address) || (isGsPrivReg(address) && !s_noGsPrivSync)) &&
         !(address == 0x10009000u && (value & 0x100u) != 0u))
         SYNC_VIF1_AT(address);
     size_t timerIndex = 0u;
