@@ -1039,6 +1039,8 @@ bool VU1Interpreter::runInParallel(bool mscal, uint8_t *vuCode, uint32_t codeSiz
         p.drain();
         ++p.stats.inline_;
         ++p.stats.refusals[refusal];
+        if ((p.stats.inline_ & 1023u) == 0u)
+            p.reportStats(); // LOCAL PATCH: also when nothing ever goes ahead (otherwise only reported at commits)
         if (dmaTraceActive())
             dmaTrace("vu1 in place (reason %d) %s %04x", refusal, program ? program->name + 8 : "-", entryPc);
         return false;

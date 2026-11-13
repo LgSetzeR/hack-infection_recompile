@@ -364,13 +364,17 @@ namespace ps2x::pgs
         static constexpr uint8_t kBlockZ32[4][8] = {
             {24, 25, 28, 29, 8, 9, 12, 13}, {26, 27, 30, 31, 10, 11, 14, 15},
             {16, 17, 20, 21, 0, 1, 4, 5},   {18, 19, 22, 23, 2, 3, 6, 7}};
+        // Half resolution is plenty for the window's ambient occlusion and costs this (VIF1) thread a quarter.
+        const uint32_t outWidth = width / 2u, outHeight = height / 2u;
         thread_local std::vector<float> depth;
-        depth.resize(size_t(width) * height);
+        depth.resize(size_t(outWidth) * outHeight);
         const uint32_t base = zbp * 32u; // in blocks
-        for (uint32_t y = 0; y < height; ++y)
+        for (uint32_t oy = 0; oy < outHeight; ++oy)
         {
-            for (uint32_t x = 0; x < width; ++x)
+            const uint32_t y = oy * 2u;
+            for (uint32_t ox = 0; ox < outWidth; ++ox)
             {
+                const uint32_t x = ox * 2u;
                 float d = 0.0f;
                 if (zpsm == 0x30u || zpsm == 0x31u)
                 {
@@ -390,10 +394,10 @@ namespace ps2x::pgs
                     std::memcpy(&z, vram + (addr & (4u * 1024u * 1024u - 2u)), 2);
                     d = static_cast<float>(z) / 65536.0f;
                 }
-                depth[size_t(y) * width + x] = d;
+                depth[size_t(oy) * outWidth + ox] = d;
             }
         }
-        ps2PostfxPutDepth(depth.data(), width, height);
+        ps2PostfxPutDepth(depth.data(), outWidth, outHeight);
     }
 
     void readDepthLocked(State &s)
