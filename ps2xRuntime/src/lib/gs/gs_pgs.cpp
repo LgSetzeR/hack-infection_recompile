@@ -189,13 +189,23 @@ namespace ps2x::pgs
             s.scanoutShift = quality.scanoutShift;
             if (!s.gs.init(&s.device, options))
                 return fail("GSInterface init failed");
-            // LOCAL PATCH: settings video.sharp_textures (PS2X_PGS_SHARP_TEXTURES=1): always the finest texture level.
-            if (const char *sharp = std::getenv("PS2X_PGS_SHARP_TEXTURES"); sharp && sharp[0] == '1')
+            // LOCAL PATCH: settings video.sharp_textures (PS2X_PGS_SHARP_TEXTURES=1): always the finest texture level;
+            // video.texture_upscale (PS2X_PGS_TEXTURE_UPSCALE=2/4): edge-directed texture magnification (patched paraLLEl-GS).
             {
                 Hacks hacks = {};
-                hacks.disable_mipmaps = true;
+                if (const char *sharp = std::getenv("PS2X_PGS_SHARP_TEXTURES"); sharp && sharp[0] == '1')
+                {
+                    hacks.disable_mipmaps = true;
+                    std::fprintf(stderr, "[pgs] sharp textures (no mipmaps)\n");
+                }
+#ifdef PS2X_PGS_TEXTURE_UPSCALE_PATCH
+                if (const char *up = std::getenv("PS2X_PGS_TEXTURE_UPSCALE"); up && (up[0] == '2' || up[0] == '4'))
+                {
+                    hacks.texture_upscale = static_cast<uint32_t>(up[0] - '0');
+                    std::fprintf(stderr, "[pgs] HD texture filter %ux\n", hacks.texture_upscale);
+                }
+#endif
                 s.gs.set_hacks(hacks);
-                std::fprintf(stderr, "[pgs] sharp textures (no mipmaps)\n");
             }
             s.gs.set_signal_interface(&s.signals);
 

@@ -49,8 +49,16 @@ function Build($bdir, $extra, $label) {
   $cfg = "cmake -S `"$port\src`" -B `"$bdir`" $common $extra"
   cmd /c "`"$vcvars`" >nul && $cfg" 2>&1 | Out-File $log -Append -Encoding utf8
   Log "[3/3] Compilando ($label) com $jobs threads (progresso como [N/Total]; a 1a vez demora)..."
+  # The game must be closed: a running ps2EntryRunner.exe cannot be overwritten and the link fails ("permission denied").
+  while (Get-Process ps2EntryRunner -ErrorAction SilentlyContinue) {
+    Log 'O jogo (ps2EntryRunner.exe) esta aberto: feche-o e aperte uma tecla para continuar a compilacao.'
+    cmd /c pause | Out-Null
+  }
   cmd /c "`"$vcvars`" >nul && cmake --build `"$bdir`" --target ps2EntryRunner -j $jobs" 2>&1 | ForEach-Object { Write-Host $_; "$_" | Out-File $log -Append -Encoding utf8 }
-  return (Get-ChildItem $bdir -Recurse -Filter ps2EntryRunner.exe -ErrorAction SilentlyContinue | Select-Object -First 1)
+  $ok = $LASTEXITCODE -eq 0
+  $exe = Get-ChildItem $bdir -Recurse -Filter ps2EntryRunner.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $ok) { Log "ERRO: a compilacao ($label) falhou (codigo $LASTEXITCODE); o executavel antigo continua la. Veja build.log."; return $null }
+  return $exe
 }
 # GPU (Vulkan, paraLLEl-GS): 1C_COMPILAR_GPU.bat compila so esta versao, em build-gpu, com o Clang.
 if ($env:PS2X_BUILD_GPU -eq '1') {

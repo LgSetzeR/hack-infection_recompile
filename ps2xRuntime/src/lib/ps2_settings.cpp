@@ -371,6 +371,15 @@ namespace ps2x::settings
                      "Usa sempre o nível mais detalhado das texturas (sem mipmaps): mais detalhe à distância em "
                      "resolução alta, pode cintilar um pouco.", Kind::Bool, "false", "PS2X_PGS_SHARP_TEXTURES", {}, {}, 0,
                      0, nullptr, false});
+                // LOCAL PATCH: paraLLEl-GS Hacks::texture_upscale (third_party patch), read when the renderer starts.
+                Definition upscale{"video", "texture_upscale", "Filtro HD de texturas (Vulkan)",
+                                   "Amplia as texturas (menus, textos, 2D e modelos) com um filtro que arredonda os contornos "
+                                   "(estilo xBR) antes do jogo desenhar: letras e interface mais lisas, cara de remaster. "
+                                   "4x é mais liso e usa mais memória de vídeo. Vale ao reiniciar o jogo.",
+                                   Kind::Choice, "off", "PS2X_PGS_TEXTURE_UPSCALE", {"off", "2x", "4x"},
+                                   {"Desligado", "2x", "4x"}, 0, 0, nullptr, false};
+                upscale.choiceEnvironment = {"", "2", "4"};
+                add(upscale);
                 Definition fps{"video", "fps_target", "Frame rate target",
                                "60 is the game's own rate. 30 shows a steady, evenly paced 30; 50 shows 5 of every 6 "
                                "frames at normal speed (for 50 Hz screens); unlocked removes every cap and the vsync wait.",
