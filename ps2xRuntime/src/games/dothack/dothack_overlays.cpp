@@ -279,6 +279,7 @@ namespace
             return;
         }
         g_current = kind;
+        ps2x::hud::forceNarrow(kind == 3); // widescreen: the desktop is shown 4:3 between bars
         std::fprintf(stderr, "[dothack] overlay %s (kind %d) active\n", name, kind);
     }
 
@@ -521,7 +522,8 @@ namespace
     }
     void hookSetViewScreenClip(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const float factor = t_inAnmDraw > 0 ? 1.0f : ps2xWidescreenFactor();
+        // The desktop (DESKTOP.PRG: mailer, news, board) is a 2D screen with a few 3D pieces: it stays 4:3 whole.
+        const float factor = (t_inAnmDraw > 0 || g_current == 3) ? 1.0f : ps2xWidescreenFactor();
         const uint32_t ra = GPR_U32(ctx, 31);
         const uint32_t viewClip = GPR_U32(ctx, 5), clipScreen = GPR_U32(ctx, 6);
         if (factor < 0.999f)

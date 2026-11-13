@@ -464,6 +464,7 @@ public:
     std::atomic<uint64_t> m_vu1CodeGeneration{0};
     // I/O registers
     std::unordered_map<uint32_t, uint32_t> m_ioRegisters;
+    bool m_gifStatFqcMaybeSet = true; // LOCAL PATCH: advanceEeTimers clears GIF_STAT.FQC only after it may have been set
 
     // Registers
     GSRegisters gs_regs;

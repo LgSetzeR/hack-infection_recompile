@@ -1807,7 +1807,10 @@ void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
             constexpr uint64_t kSlack = kClock / 25u; // 40 ms
             if (s_start == std::chrono::steady_clock::time_point{})
                 s_start = std::chrono::steady_clock::now();
-            if ((s_tick++ & 63u) == 0u || s_issued + s_held + eeCycles > s_budget)
+            // LOCAL PATCH: while the IOP is held back (the game charges cycles faster than real time), reading the clock on
+            // every call cost 10%+ of the game thread (RtlQueryPerformanceCounter); one call in 8 is plenty.
+            const uint32_t tick = s_tick++;
+            if ((tick & 63u) == 0u || ((tick & 7u) == 0u && s_issued + s_held + eeCycles > s_budget))
             {
                 const uint64_t us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                                               std::chrono::steady_clock::now() - s_start).count());

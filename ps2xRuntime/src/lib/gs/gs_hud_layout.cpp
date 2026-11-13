@@ -285,9 +285,17 @@ namespace ps2x::hud
         g_sceneShown.store(scene, std::memory_order_relaxed);
     }
 
+    std::atomic<bool> g_forceNarrow{false};
+
+    void forceNarrow(bool narrow)
+    {
+        g_forceNarrow.store(narrow, std::memory_order_relaxed);
+    }
+
     bool pillarbox()
     {
-        return g_layout != Layout::Off && !g_sceneShown.load(std::memory_order_relaxed);
+        return g_layout != Layout::Off &&
+               (g_forceNarrow.load(std::memory_order_relaxed) || !g_sceneShown.load(std::memory_order_relaxed));
     }
 
     const uint8_t *apply(uint8_t path, const uint8_t *data, uint32_t sizeBytes, const GsState &state,

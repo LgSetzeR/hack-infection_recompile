@@ -518,9 +518,15 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
 
     constexpr uint32_t kGifStat = 0x10003020u;
     constexpr uint32_t kGifFqcMask = 0x1F000000u;
-    auto gifStatIt = m_ioRegisters.find(kGifStat);
-    if (gifStatIt != m_ioRegisters.end())
-        gifStatIt->second &= ~kGifFqcMask;
+    // LOCAL PATCH: called for every guest checkpoint (5% of the game thread): no hash lookup when GIF_STAT's FIFO count
+    // is already clear, and no timer arithmetic while no timer counts.
+    if (m_gifStatFqcMaybeSet)
+    {
+        auto gifStatIt = m_ioRegisters.find(kGifStat);
+        if (gifStatIt != m_ioRegisters.end())
+            gifStatIt->second &= ~kGifFqcMask;
+        m_gifStatFqcMaybeSet = false;
+    }
 
     uint32_t interruptMask = 0u;
     for (size_t index = 0; index < m_eeTimers.size(); ++index)
@@ -1481,6 +1487,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     }
 
     m_ioRegisters[address] = value;
+    if (address == 0x10003020u)
+        m_gifStatFqcMaybeSet = true;
 
     if (address >= 0x10003C00u && address < 0x10003E00u)
     {
@@ -2225,6 +2233,7 @@ void PS2Memory::processPendingTransfers()
         constexpr uint32_t kGifFqcMask = 0x1F000000u;
         uint32_t &gifStat = m_ioRegisters[kGifStat];
         gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
+        m_gifStatFqcMaybeSet = true;
     }
 
     for (size_t idx = 0; idx < m_pendingGifTransfers.size(); ++idx)
