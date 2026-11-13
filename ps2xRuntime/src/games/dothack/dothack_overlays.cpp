@@ -64,8 +64,10 @@ namespace
         g_origOpeningMain(rdram, ctx, runtime);
         if (s_after >= 0 && ctx->pc == ra && ++s_calls > s_after && GPR_U32(ctx, 2) == 0u)
         {
-            std::fprintf(stderr, "[dothack] title menu: forcing New Game\n");
-            SET_GPR_U32(ctx, 2, 2u);
+            // PS2X_DOTHACK_TITLE_CHOICE=<v>: the value reported instead of New Game's 2 (test aid).
+            static const uint32_t s_choice = []() { const char *e = std::getenv("PS2X_DOTHACK_TITLE_CHOICE"); return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 0)) : 2u; }();
+            std::fprintf(stderr, "[dothack] title menu: forcing choice %u\n", s_choice);
+            SET_GPR_U32(ctx, 2, s_choice);
             s_calls = -1000000;
         }
     }

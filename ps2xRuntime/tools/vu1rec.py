@@ -186,8 +186,10 @@ def decode_upper(upper):
 
 
 # EFU lower-special opcode -> latency (VU1Interpreter::decodeLowerUsage).
-EFU_LATENCY = {0x70: 11, 0x71: 18, 0x72: 18, 0x73: 24, 0x74: 54, 0x75: 54, 0x76: 12, 0x77: 18, 0x78: 12, 0x79: 29,
-               0x7A: 12, 0x7C: 54, 0x7D: 44}
+# LOCAL FIX: PCSX2's lower T3 tables: 0x78 ESQRT, 0x79 ERSQRT, 0x7A ERCPR, 0x7C ESIN, 0x7D EATAN, 0x7E EEXP (0x77 unused);
+# they were one slot off from 0x77 on (0x79, ERSQRT, ran ESIN: the bone and skin programs' light renormalisation).
+EFU_LATENCY = {0x70: 11, 0x71: 18, 0x72: 18, 0x73: 24, 0x74: 54, 0x75: 54, 0x76: 12, 0x78: 12, 0x79: 18,
+               0x7A: 12, 0x7C: 29, 0x7D: 54, 0x7E: 44}
 
 
 def lower_special(lower):
@@ -1490,19 +1492,19 @@ class Emitter:
                     for component in range(4):
                         compute.append(f'lsum += norm(x.vf[{vf_s}][{component}]);')
                     compute.append('x.queueP(t, lsum, 12u);')
-                elif special in (0x77, 0x78, 0x79, 0x7A, 0x7C, 0x7D):
+                elif special in (0x78, 0x79, 0x7A, 0x7C, 0x7D, 0x7E):
                     comp = (l >> 21) & 3
                     compute.append(f'const float lv = norm(x.vf[{vf_s}][{comp}]);')
-                    if special == 0x77:  # ERSQRT
+                    if special == 0x79:  # ERSQRT
                         compute.append('float lr = lv; if (lr >= 0.0f) { lr = std::sqrt(lr); if (lr != 0.0f) lr = 1.0f / lr; }')
                         compute.append('x.queueP(t, lr, 18u);')
                     elif special == 0x78:  # ESQRT
                         compute.append('x.queueP(t, lv >= 0.0f ? std::sqrt(lv) : lv, 12u);')
-                    elif special == 0x79:  # ESIN
+                    elif special == 0x7C:  # ESIN
                         compute.append('x.queueP(t, ps2x::vu1efu::vuEsin(lv), 29u);')
                     elif special == 0x7A:  # ERCPR
                         compute.append('x.queueP(t, lv != 0.0f ? 1.0f / lv : lv, 12u);')
-                    elif special == 0x7C:  # EATAN
+                    elif special == 0x7D:  # EATAN
                         compute.append('x.queueP(t, ps2x::vu1efu::vuEatan(lv, 1.0f), 54u);')
                     else:  # EEXP
                         compute.append('x.queueP(t, ps2x::vu1efu::vuEexp(lv), 44u);')
