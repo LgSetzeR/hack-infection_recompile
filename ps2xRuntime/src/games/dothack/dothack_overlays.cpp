@@ -29,6 +29,10 @@ extern std::atomic<bool> g_ps2Vu1RecordArmed; // ps2_vu1_core.cpp (LOCAL DEBUG)
 void ps2xDothackVu0SelfTest(uint8_t *rdram, PS2Runtime *runtime); // dothack_vu0test.cpp (LOCAL DEBUG)
 void ps2xDothackVu0LiveCompare(PS2Runtime &runtime);
 void ps2xDothackVu0StubSelect(PS2Runtime &runtime);
+#include "runtime/gs/gs_hud_layout.h"
+
+float ps2xWidescreenFactor(); // ps2_runtime.cpp
+
 namespace
 {
     constexpr uint32_t kOverlayBase = 0x00400800u;
@@ -495,8 +499,53 @@ namespace
             std::fprintf(stderr, "[dothack] inflate calls=%u bad=%u\n", s_calls, s_bad);
     }
 
+
+    // LOCAL PATCH: widescreen (settings [video] aspect 16:9 / 21:9 / 32:9 / auto -> ps2xWidescreenFactor() < 1).
+    // ccSetViewScreenClipMatrix(viewScreen, viewClip, clipScreen, scrz, ax, ay, cx, cy, zmin, zmax, nearz, farz) builds
+    // the camera's three matrices. The picture is narrowed by scaling ax (f13), as PCSX2's widescreen patches do; the
+    // culling frustum (viewClip, whose x scale comes from a constant, not from ax) is widened by the same factor so the
+    // new edges are not culled, and clipScreen keeps viewClip x clipScreen = viewScreen. The window then shows the 640
+    // pixels stretched to 16:9 (the HUD is stretched with it, as with the PCSX2 patch).
+    constexpr uint32_t kSetViewScreenClipMatrix = 0x00101F60u;
+    PS2Runtime::RecompiledFunction g_origSetViewScreenClip = nullptr;
+    void hookSetViewScreenClip(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const float factor = ps2xWidescreenFactor();
+        const uint32_t ra = GPR_U32(ctx, 31);
+        const uint32_t viewClip = GPR_U32(ctx, 5), clipScreen = GPR_U32(ctx, 6);
+        if (factor < 0.999f)
+            ctx->f[13] *= factor;
+        g_origSetViewScreenClip(rdram, ctx, runtime);
+        if (factor < 0.999f && ctx->pc == ra)
+        {
+            auto scale = [&](uint32_t addr, float k)
+            {
+                float v = 0.0f;
+                std::memcpy(&v, rdram + (addr & 0x01FFFFFFu), 4);
+                v *= k;
+                std::memcpy(rdram + (addr & 0x01FFFFFFu), &v, 4);
+            };
+            scale(viewClip, factor);          // [0][0]: wider frustum
+            scale(clipScreen, 1.0f / factor); // [0][0]: same picture
+        }
+    }
+
     void applyDothackInfection(PS2Runtime &runtime)
     {
+        {
+            if (ps2xWidescreenFactor() < 0.999f && !g_origSetViewScreenClip)
+            {
+                g_origSetViewScreenClip = runtime.lookupFunction(kSetViewScreenClipMatrix);
+                runtime.replaceFunction(kSetViewScreenClipMatrix, &hookSetViewScreenClip);
+                std::fprintf(stderr, "[dothack] widescreen: camera width x%.3f\n", 1.0f / ps2xWidescreenFactor());
+                // Frames with a 3D scene (VU1 XGKICK, PATH1) are shown wide; 2D screens (movies, the desktop, menus)
+                // stay 4:3 between bars. The HUD over the scene is left as drawn (stretched), as with PCSX2's patch.
+                ps2x::hud::Rule rule;
+                rule.pathMask = 0u;
+                rule.scenePathMask = 0x3u;
+                ps2x::hud::enable(ps2xWidescreenFactor(), rule);
+            }
+        }
         ps2xDothackVu0StubSelect(runtime); // PS2X_VU0_STUB (diagnostic)
         if (std::getenv("PS2X_VU0_LIVECMP")) // LOCAL DEBUG
             ps2xDothackVu0LiveCompare(runtime);

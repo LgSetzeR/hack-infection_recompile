@@ -272,7 +272,12 @@ namespace ps2x::hud
     {
         if (g_layout == Layout::Off)
             return;
-        const bool scene = sceneRecent(displayFbp, tick);
+        // LOCAL PATCH: also a scene drawn into this buffer at any time since the previous swap (a game running at
+        // 15 fps or less takes more than kSceneTicks vsyncs per frame, and its 3D frames flickered to 4:3).
+        static uint64_t s_prevSwapTick = 0;
+        const uint64_t mark = g_sceneTick[displayFbp & 511u].load(std::memory_order_relaxed);
+        const bool scene = sceneRecent(displayFbp, tick) || (mark != 0 && mark > s_prevSwapTick);
+        s_prevSwapTick = tick;
         static const bool s_trace = std::getenv("PS2X_WIDESCREEN_HUD_TRACE") != nullptr;
         if (s_trace && scene != g_sceneShown.load(std::memory_order_relaxed))
             std::fprintf(stderr, "[hud] t=%llu shown at %s (fbp %u)\n", static_cast<unsigned long long>(tick),

@@ -3727,6 +3727,36 @@ void PS2Runtime::HandleIntegerOverflow(R5900Context *ctx)
     raiseCop0Exception(ctx, EXCEPTION_INTEGER_OVERFLOW);
 }
 
+// LOCAL PATCH: the depth picture for the ambient-occlusion post effect. The Vulkan renderer (gs_pgs.cpp) reads the GS
+// Z buffer of the scanned-out frame when the window asks for it (g_ps2PostfxDepthWanted) and hands it over here as
+// floats (0 far .. 1 near), one per frame-buffer pixel; the window thread uploads the newest one.
+std::atomic<bool> g_ps2PostfxDepthWanted{false};
+namespace
+{
+    std::mutex g_postfxDepthMutex;
+    std::vector<uint8_t> g_postfxDepth;
+    uint32_t g_postfxDepthW = 0, g_postfxDepthH = 0, g_postfxDepthSerial = 0;
+}
+void ps2PostfxPutDepth(const float *depth, uint32_t width, uint32_t height)
+{
+    std::lock_guard<std::mutex> lock(g_postfxDepthMutex);
+    g_postfxDepth.assign(reinterpret_cast<const uint8_t *>(depth), reinterpret_cast<const uint8_t *>(depth) + size_t(width) * height * 4u);
+    g_postfxDepthW = width;
+    g_postfxDepthH = height;
+    ++g_postfxDepthSerial;
+}
+static bool ps2PostfxTakeDepth(uint32_t &serial, std::vector<uint8_t> &out, uint32_t &width, uint32_t &height)
+{
+    std::lock_guard<std::mutex> lock(g_postfxDepthMutex);
+    if (g_postfxDepthSerial == serial || g_postfxDepth.empty())
+        return false;
+    serial = g_postfxDepthSerial;
+    out = g_postfxDepth;
+    width = g_postfxDepthW;
+    height = g_postfxDepthH;
+    return true;
+}
+
 namespace
 {
     // Live player settings for the window and the picture (ps2x::settings, the F1 menu),
@@ -3743,6 +3773,14 @@ uniform int mode;          // 0 plain, 1 scanlines, 2 CRT
 uniform int fxaa;
 uniform float sharpen;     // 0 = off .. 1 = strongest (settings video.sharpening / 100)
 uniform vec2 screenStep;   // texture coordinates of one window pixel
+// LOCAL PATCH: post effects (settings video.postfx_*, 0..1 each): glow around bright areas, light shafts from the
+// brightest spot, livelier colours, and ambient occlusion from the GS depth buffer (texture1, when the renderer sends one).
+uniform float bloom;
+uniform float rays;
+uniform float vibrance;
+uniform float aoStrength;
+uniform sampler2D texture1; // depth: r = GS Z / 2^24 (0 far .. 1 near), picture-sized
+uniform int aoValid;
 out vec4 finalColor;
 
 float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
@@ -3785,6 +3823,77 @@ vec3 antialiased(vec2 uv)
     return (lb < lmin || lb > lmax) ? a : b;
 }
 
+vec3 brightPass(vec3 c, float threshold) { float l = luma(c); return c * max(l - threshold, 0.0) / max(l, 1e-3); }
+
+vec3 bloomAt(vec2 uv)
+{
+    vec3 sum = vec3(0.0);
+    vec2 r1 = vec2(0.006, 0.008) * pictureUv;
+    vec2 r2 = vec2(0.015, 0.020) * pictureUv;
+    for (int i = 0; i < 8; ++i)
+    {
+        float a = float(i) * 0.785398 + 0.39;
+        vec2 d = vec2(cos(a), sin(a));
+        sum += brightPass(texture(texture0, uv + d * r1).rgb, 0.62);
+        sum += 0.6 * brightPass(texture(texture0, uv + d * r2).rgb, 0.62);
+    }
+    return sum / 12.8;
+}
+
+// The light source: the centroid of the very bright parts of a coarse grid over the picture (none: w = 0).
+vec3 lightSource()
+{
+    vec2 acc = vec2(0.0);
+    float total = 0.0;
+    for (int y = 0; y < 6; ++y)
+        for (int x = 0; x < 8; ++x)
+        {
+            vec2 p = (vec2(float(x), float(y)) + 0.5) / vec2(8.0, 6.0) * pictureUv;
+            float w = max(luma(texture(texture0, p).rgb) - 0.82, 0.0);
+            acc += p * w;
+            total += w;
+        }
+    return total > 0.02 ? vec3(acc / total, min(total * 2.0, 1.0)) : vec3(0.0);
+}
+
+vec3 raysAt(vec2 uv, vec3 light)
+{
+    vec2 delta = (light.xy - uv) / 24.0;
+    vec2 p = uv;
+    float decay = 1.0;
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < 24; ++i)
+    {
+        p += delta;
+        sum += brightPass(texture(texture0, p).rgb, 0.7) * decay;
+        decay *= 0.93;
+    }
+    return sum / 24.0 * light.z * vec3(1.0, 0.92, 0.78);
+}
+
+float depthAt(vec2 uv) { return texture(texture1, uv / pictureUv).r; }
+
+// Ambient occlusion from the depth buffer: neighbours nearer than this pixel (by a little, not by a whole object in
+// front) darken it. GS Z grows towards the camera.
+float occlusion(vec2 uv)
+{
+    float d = depthAt(uv);
+    if (d <= 0.0)
+        return 1.0;
+    float occ = 0.0;
+    vec2 radius = vec2(0.010, 0.013) * pictureUv;
+    for (int i = 0; i < 12; ++i)
+    {
+        float a = float(i) * 2.399963;
+        float r = (float(i) + 1.0) / 12.0;
+        vec2 o = vec2(cos(a), sin(a)) * radius * r;
+        float diff = depthAt(uv + o) - d;
+        float range = d * 0.02;
+        occ += diff > d * 0.0008 ? smoothstep(range * 4.0, range, diff) : 0.0;
+    }
+    return 1.0 - occ / 12.0;
+}
+
 void main()
 {
     vec2 uv = fragTexCoord;
@@ -3805,6 +3914,24 @@ void main()
     vec3 color = fxaa == 1 ? antialiased(uv) : texture(texture0, uv).rgb;
     if (sharpen > 0.0)
         color = casSharpen(uv, color);
+    if (aoStrength > 0.0 && aoValid == 1)
+        color *= mix(1.0, occlusion(uv), aoStrength);
+    if (bloom > 0.0)
+        color += bloomAt(uv) * bloom * 1.6;
+    if (rays > 0.0)
+    {
+        vec3 light = lightSource();
+        if (light.z > 0.0)
+            color += raysAt(uv, light) * rays * 2.2;
+    }
+    if (vibrance > 0.0)
+    {
+        float l = luma(color);
+        float sat = max(color.r, max(color.g, color.b)) - min(color.r, min(color.g, color.b));
+        color = max(mix(vec3(l), color, 1.0 + vibrance * 0.6 * (1.0 - sat)), 0.0);
+        color = mix(color, color * color * (3.0 - 2.0 * color), vibrance * 0.25); // a gentle S-curve: more depth
+    }
+    color = min(color, vec3(1.0));
     if (mode >= 1)
     {
         // A dark gap between the picture's lines.
@@ -3836,6 +3963,10 @@ void main()
         int uniformSharpen = -1;
         int uniformScreenStep = -1;
         float sharpen = 0.0f; // settings video.sharpening (0..100) / 100
+        float bloom = 0.0f, rays = 0.0f, vibrance = 0.0f, ao = 0.0f; // settings video.postfx_* / 100
+        int uniformBloom = -1, uniformRays = -1, uniformVibrance = -1, uniformAo = -1, uniformAoValid = -1, uniformDepth = -1;
+        Texture2D depthTex{};
+        uint32_t depthSerial = 0;
         std::string window = "windowed";
         std::string aspect = "4:3";
         std::string filter;
@@ -3969,12 +4100,18 @@ void main()
             showFps = settings::getBool("performance", "show_fps");
             antialias = settings::getBool("video", "antialias");
             sharpen = static_cast<float>(std::clamp(settings::getNumber("video", "sharpening"), 0, 100)) / 100.0f;
+            bloom = static_cast<float>(std::clamp(settings::getNumber("video", "postfx_bloom"), 0, 100)) / 100.0f;
+            rays = static_cast<float>(std::clamp(settings::getNumber("video", "postfx_sunrays"), 0, 100)) / 100.0f;
+            vibrance = static_cast<float>(std::clamp(settings::getNumber("video", "postfx_vibrance"), 0, 100)) / 100.0f;
+            ao = static_cast<float>(std::clamp(settings::getNumber("video", "postfx_ssao"), 0, 100)) / 100.0f;
+            g_ps2PostfxDepthWanted.store(ao > 0.0f, std::memory_order_relaxed);
         }
 
         // Draws the frame, through the filter shader when a filter or FXAA is on.
         void drawFrame(const Texture2D &frameTex, const Rectangle &src, const Rectangle &dst)
         {
-            const bool filtered = shaderMode != 0 || antialias || sharpen > 0.0f;
+            const bool filtered = shaderMode != 0 || antialias || sharpen > 0.0f || bloom > 0.0f || rays > 0.0f ||
+                                  vibrance > 0.0f || ao > 0.0f;
 #if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
             if (filtered && !shaderTried)
             {
@@ -3988,6 +4125,12 @@ void main()
                 uniformFxaa = GetShaderLocation(shader, "fxaa");
                 uniformSharpen = GetShaderLocation(shader, "sharpen");
                 uniformScreenStep = GetShaderLocation(shader, "screenStep");
+                uniformBloom = GetShaderLocation(shader, "bloom");
+                uniformRays = GetShaderLocation(shader, "rays");
+                uniformVibrance = GetShaderLocation(shader, "vibrance");
+                uniformAo = GetShaderLocation(shader, "aoStrength");
+                uniformAoValid = GetShaderLocation(shader, "aoValid");
+                uniformDepth = GetShaderLocation(shader, "texture1");
             }
             if (filtered && IsShaderValid(shader))
             {
@@ -4003,6 +4146,38 @@ void main()
                                        dst.height > 0.0f ? src.height / dst.height / size[1] : 1.0f / size[1]};
                 SetShaderValue(shader, uniformSharpen, &sharpen, SHADER_UNIFORM_FLOAT);
                 SetShaderValue(shader, uniformScreenStep, step, SHADER_UNIFORM_VEC2);
+                SetShaderValue(shader, uniformBloom, &bloom, SHADER_UNIFORM_FLOAT);
+                SetShaderValue(shader, uniformRays, &rays, SHADER_UNIFORM_FLOAT);
+                SetShaderValue(shader, uniformVibrance, &vibrance, SHADER_UNIFORM_FLOAT);
+                SetShaderValue(shader, uniformAo, &ao, SHADER_UNIFORM_FLOAT);
+                int aoValid = 0;
+                if (ao > 0.0f)
+                {
+                    // The renderer's latest depth picture (ps2PostfxTakeDepth), uploaded when it changed.
+                    uint32_t w = 0, h = 0;
+                    static std::vector<uint8_t> s_depth;
+                    if (ps2PostfxTakeDepth(depthSerial, s_depth, w, h))
+                    {
+                        if (depthTex.id == 0 || depthTex.width != static_cast<int>(w) || depthTex.height != static_cast<int>(h))
+                        {
+                            if (depthTex.id != 0)
+                                UnloadTexture(depthTex);
+                            Image img{s_depth.data(), static_cast<int>(w), static_cast<int>(h), 1,
+                                      PIXELFORMAT_UNCOMPRESSED_R32};
+                            depthTex = LoadTextureFromImage(img);
+                            SetTextureFilter(depthTex, TEXTURE_FILTER_POINT);
+                        }
+                        else
+                            UpdateTexture(depthTex, s_depth.data());
+                    }
+                    if (depthTex.id != 0)
+                    {
+                        aoValid = 1;
+                        // The depth picture covers the frame texture's picture (same picture corner as uv / pictureUv).
+                        SetShaderValueTexture(shader, uniformDepth, depthTex);
+                    }
+                }
+                SetShaderValue(shader, uniformAoValid, &aoValid, SHADER_UNIFORM_INT);
                 BeginShaderMode(shader);
                 DrawTexturePro(frameTex, src, dst, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
                 EndShaderMode();

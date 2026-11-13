@@ -354,6 +354,23 @@ namespace ps2x::settings
                 add({"video", "sharpening", "Sharpening",
                      "Contrast adaptive sharpening of the finished picture, 0 = off. Applies at once.", Kind::Number, "20",
                      nullptr, {}, {}, 0, 100, "Off", true});
+                // LOCAL PATCH: post effects of the window's shader (ps2_runtime.cpp kFilterShader), 0 = off; apply at once.
+                add({"video", "postfx_bloom", "Brilho (bloom)",
+                     "Um brilho suave em volta das partes claras da imagem, 0 = desligado.", Kind::Number, "0", "PS2X_POSTFX_BLOOM",
+                     {}, {}, 0, 100, "Off", true});
+                add({"video", "postfx_sunrays", "Raios de luz",
+                     "Feixes de luz saindo da parte mais clara da tela (sol, magia, janelas), 0 = desligado.",
+                     Kind::Number, "0", "PS2X_POSTFX_SUNRAYS", {}, {}, 0, 100, "Off", true});
+                add({"video", "postfx_vibrance", "Cores vivas",
+                     "Realça as cores menos saturadas e dá um pouco mais de contraste, 0 = desligado.", Kind::Number, "0", "PS2X_POSTFX_VIBRANCE", {}, {}, 0, 100, "Off", true});
+                add({"video", "postfx_ssao", "Oclusão de ambiente (SSAO)",
+                     "Escurece cantos e encontros de superfícies usando a profundidade da cena (só no Vulkan). "
+                     "Custa um pouco de desempenho, 0 = desligado.",
+                     Kind::Number, "0", "PS2X_POSTFX_SSAO", {}, {}, 0, 100, "Off", true});
+                add({"video", "sharp_textures", "Texturas nítidas (Vulkan)",
+                     "Usa sempre o nível mais detalhado das texturas (sem mipmaps): mais detalhe à distância em "
+                     "resolução alta, pode cintilar um pouco.", Kind::Bool, "false", "PS2X_PGS_SHARP_TEXTURES", {}, {}, 0,
+                     0, nullptr, false});
                 Definition fps{"video", "fps_target", "Frame rate target",
                                "60 is the game's own rate. 30 shows a steady, evenly paced 30; 50 shows 5 of every 6 "
                                "frames at normal speed (for 50 Hz screens); unlocked removes every cap and the vsync wait.",
@@ -457,7 +474,7 @@ namespace ps2x::settings
                  "smooth", nullptr, {"sharp", "smooth", "scanlines", "crt"}, {"Nítido", "Suave", "Scanlines", "CRT"}, 0,
                  0, nullptr, true});
             add({"video", "antialias", "Antisserrilhado (FXAA)", "Suaviza as bordas serrilhadas dos objetos.",
-                 Kind::Bool, "false", nullptr, {}, {}, 0, 0, nullptr, true});
+                 Kind::Bool, "false", "PS2X_FXAA", {}, {}, 0, 0, nullptr, true});
             add({"video", "vsync", "VSync", "Sincroniza com o monitor (evita imagem rasgada).", Kind::Bool, "true",
                  nullptr, {}, {}, 0, 0, nullptr, true});
             add({"video", "deinterlace", "Desentrelaçamento", "Junta os dois campos entrelaçados como uma TV faz.",

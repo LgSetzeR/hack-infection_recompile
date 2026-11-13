@@ -1,5 +1,7 @@
 #include "runtime/gs/gs_pgs.h"
 #include "runtime/ps2_memory.h"
+#include "runtime/gs/ps2_gs_psmct16.h"
+#include "runtime/gs/ps2_gs_psmct32.h"
 
 #include "context.hpp"
 #include "device.hpp"
@@ -13,6 +15,11 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
+
+extern std::atomic<bool> g_ps2PostfxDepthWanted;                            // ps2_runtime.cpp
+void ps2PostfxPutDepth(const float *depth, uint32_t width, uint32_t height); // ps2_runtime.cpp
+
 
 // LOCAL: PS2X_RENDERER=pcsx2 hands every entry point below to the PCSX2 GS backend (gs_pcsx2.cpp).
 namespace ps2x::pcsx2gs
@@ -182,6 +189,14 @@ namespace ps2x::pgs
             s.scanoutShift = quality.scanoutShift;
             if (!s.gs.init(&s.device, options))
                 return fail("GSInterface init failed");
+            // LOCAL PATCH: settings video.sharp_textures (PS2X_PGS_SHARP_TEXTURES=1): always the finest texture level.
+            if (const char *sharp = std::getenv("PS2X_PGS_SHARP_TEXTURES"); sharp && sharp[0] == '1')
+            {
+                Hacks hacks = {};
+                hacks.disable_mipmaps = true;
+                s.gs.set_hacks(hacks);
+                std::fprintf(stderr, "[pgs] sharp textures (no mipmaps)\n");
+            }
             s.gs.set_signal_interface(&s.signals);
 
             s.failed = false;
@@ -321,6 +336,61 @@ namespace ps2x::pgs
             slot.pending = true;
             s.next = (s.next + 1u) % 3u;
         }
+    }
+
+    // LOCAL PATCH: the GS Z buffer of the scanned-out picture for the window's ambient occlusion (settings
+    // video.postfx_ssao): the Z buffer the game last set (ZBUF_1), over the displayed rectangle, as floats 0 (far) .. 1
+    // (near). Reading VRAM waits for the GPU, so it is only done while the effect is on.
+    void readDepthLocked(State &s)
+    {
+        static constexpr uint8_t kBlockZ32[4][8] = {
+            {24, 25, 28, 29, 8, 9, 12, 13}, {26, 27, 30, 31, 10, 11, 14, 15},
+            {16, 17, 20, 21, 0, 1, 4, 5},   {18, 19, 22, 23, 2, 3, 6, 7}};
+        const auto &regs = s.gs.get_register_state();
+        const auto &zbuf = regs.ctx[0].zbuf.desc;
+        const uint32_t fbw = std::max<uint32_t>(1u, regs.ctx[0].frame.desc.FBW);
+        const uint32_t zpsm = zbuf.PSM | 0x30u;
+        const uint64_t display = s.regs->display2 ? s.regs->display2 : s.regs->display1;
+        uint32_t width = static_cast<uint32_t>((display >> 32) & 0xFFFu) + 1u;
+        uint32_t height = static_cast<uint32_t>((display >> 44) & 0x7FFu) + 1u;
+        width = std::min<uint32_t>(width, fbw * 64u);
+        height = std::min<uint32_t>(height, 1024u);
+        if (width < 16u || height < 16u)
+            return;
+        s.gs.flush();
+        const uint8_t *vram = static_cast<const uint8_t *>(s.gs.map_vram_read(0, 4u * 1024u * 1024u));
+        if (!vram)
+            return;
+        thread_local std::vector<float> depth;
+        depth.resize(size_t(width) * height);
+        const uint32_t base = zbuf.ZBP * 32u; // in blocks
+        for (uint32_t y = 0; y < height; ++y)
+        {
+            for (uint32_t x = 0; x < width; ++x)
+            {
+                float d = 0.0f;
+                if (zpsm == 0x30u || zpsm == 0x31u)
+                {
+                    const uint32_t page = (base >> 5u) + (y >> 5u) * fbw + (x >> 6u);
+                    const uint32_t block = (base & 0x1Fu) + kBlockZ32[(y >> 3u) & 3u][(x >> 3u) & 7u];
+                    const uint32_t addr = ((page + (block >> 5u)) << 13u) + (block & 0x1Fu) * 256u +
+                                          static_cast<uint32_t>(GSPSMCT32::columnTable32[y & 7u][x & 7u]) * 4u;
+                    uint32_t z = 0;
+                    std::memcpy(&z, vram + (addr & (4u * 1024u * 1024u - 4u)), 4);
+                    d = zpsm == 0x31u ? static_cast<float>(z & 0xFFFFFFu) / 16777216.0f : static_cast<float>(z) / 4294967296.0f;
+                }
+                else
+                {
+                    const uint32_t addr = zpsm == 0x3Au ? GSPSMCT16::addrPSMZ16S(base, fbw, x, y)
+                                                        : GSPSMCT16::addrPSMZ16(base, fbw, x, y);
+                    uint16_t z = 0;
+                    std::memcpy(&z, vram + (addr & (4u * 1024u * 1024u - 2u)), 2);
+                    d = static_cast<float>(z) / 65536.0f;
+                }
+                depth[size_t(y) * width + x] = d;
+            }
+        }
+        ps2PostfxPutDepth(depth.data(), width, height);
     }
 
     bool active()
@@ -515,6 +585,13 @@ namespace ps2x::pgs
         }
         if (result.image)
             readbackLocked(s, result, field);
+        if (g_ps2PostfxDepthWanted.load(std::memory_order_relaxed))
+            readDepthLocked(s);
+        // LOCAL DEBUG: PS2X_PGS_SYNC=1 waits for the GPU every frame (a software Vulkan driver falls behind and queues
+        // work without bound otherwise).
+        static const bool s_sync = std::getenv("PS2X_PGS_SYNC") != nullptr;
+        if (s_sync)
+            s.device.wait_idle();
     }
 
     void frameStats(uint64_t &produced, uint64_t &dropped, uint64_t &waiting)

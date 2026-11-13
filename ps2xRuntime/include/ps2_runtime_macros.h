@@ -995,4 +995,147 @@ static inline void ps2_pmtlo(R5900Context *ctx, __m128i v)
     ctx->lo1 = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(v, 8)));
 }
 
+// LOCAL FIX: the rest of the MMI multiply / divide family on the 128-bit HI/LO (word i of LO = bits 32i..32i+31 of
+// lo:lo1, the same for HI). Per the EE core manual; the old translations summed lanes into one 64-bit number.
+static inline void ps2_hilo_load(const R5900Context *ctx, uint32_t lo[4], uint32_t hi[4])
+{
+    lo[0] = static_cast<uint32_t>(ctx->lo); lo[1] = static_cast<uint32_t>(ctx->lo >> 32);
+    lo[2] = static_cast<uint32_t>(ctx->lo1); lo[3] = static_cast<uint32_t>(ctx->lo1 >> 32);
+    hi[0] = static_cast<uint32_t>(ctx->hi); hi[1] = static_cast<uint32_t>(ctx->hi >> 32);
+    hi[2] = static_cast<uint32_t>(ctx->hi1); hi[3] = static_cast<uint32_t>(ctx->hi1 >> 32);
+}
+static inline void ps2_hilo_store(R5900Context *ctx, const uint32_t lo[4], const uint32_t hi[4])
+{
+    ctx->lo = static_cast<uint64_t>(lo[0]) | (static_cast<uint64_t>(lo[1]) << 32);
+    ctx->lo1 = static_cast<uint64_t>(lo[2]) | (static_cast<uint64_t>(lo[3]) << 32);
+    ctx->hi = static_cast<uint64_t>(hi[0]) | (static_cast<uint64_t>(hi[1]) << 32);
+    ctx->hi1 = static_cast<uint64_t>(hi[2]) | (static_cast<uint64_t>(hi[3]) << 32);
+}
+// PMULTW / PMULTUW / PMADDW / PMADDUW / PMSUBW: words 0 and 2. mode 0 mult, 1 add, -1 sub. LO.d = sext(low half),
+// HI.d = sext(high half) of each 64-bit result (the accumulated value is HI.w:LO.w of that lane); rd.d = the result.
+static inline __m128i ps2_pmultw_family(R5900Context *ctx, __m128i rs, __m128i rt, bool isSigned, int mode)
+{
+    alignas(16) uint32_t a[4], b[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(a), rs);
+    _mm_store_si128(reinterpret_cast<__m128i *>(b), rt);
+    uint32_t lo[4], hi[4];
+    ps2_hilo_load(ctx, lo, hi);
+    uint64_t out[2];
+    for (int lane = 0; lane < 2; ++lane)
+    {
+        const int w = lane * 2;
+        const uint64_t product = isSigned ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a[w])) *
+                                                                  static_cast<int64_t>(static_cast<int32_t>(b[w])))
+                                          : static_cast<uint64_t>(a[w]) * static_cast<uint64_t>(b[w]);
+        const uint64_t acc = (static_cast<uint64_t>(hi[w]) << 32) | lo[w];
+        const uint64_t r = mode == 0 ? product : mode > 0 ? acc + product : acc - product;
+        lo[w] = static_cast<uint32_t>(r);
+        lo[w + 1] = (static_cast<int32_t>(lo[w]) < 0) ? 0xFFFFFFFFu : 0u;
+        hi[w] = static_cast<uint32_t>(r >> 32);
+        hi[w + 1] = (static_cast<int32_t>(hi[w]) < 0) ? 0xFFFFFFFFu : 0u;
+        out[lane] = r;
+    }
+    ps2_hilo_store(ctx, lo, hi);
+    return _mm_set_epi64x(static_cast<long long>(out[1]), static_cast<long long>(out[0]));
+}
+// PDIVW / PDIVUW: words 0 and 2; LO.d = sext(quotient), HI.d = sext(remainder).
+static inline void ps2_pdivw_family(R5900Context *ctx, __m128i rs, __m128i rt, bool isSigned)
+{
+    alignas(16) uint32_t a[4], b[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(a), rs);
+    _mm_store_si128(reinterpret_cast<__m128i *>(b), rt);
+    uint32_t lo[4], hi[4];
+    ps2_hilo_load(ctx, lo, hi);
+    for (int w = 0; w < 4; w += 2)
+    {
+        uint32_t q, r;
+        if (isSigned)
+        {
+            const int32_t n = static_cast<int32_t>(a[w]), d = static_cast<int32_t>(b[w]);
+            if (d == 0) { q = n < 0 ? 1u : 0xFFFFFFFFu; r = static_cast<uint32_t>(n); }
+            else if (d == -1 && n == INT32_MIN) { q = static_cast<uint32_t>(INT32_MIN); r = 0u; }
+            else { q = static_cast<uint32_t>(n / d); r = static_cast<uint32_t>(n % d); }
+        }
+        else
+        {
+            if (b[w] == 0u) { q = 0xFFFFFFFFu; r = a[w]; }
+            else { q = a[w] / b[w]; r = a[w] % b[w]; }
+        }
+        lo[w] = q; lo[w + 1] = static_cast<int32_t>(q) < 0 ? 0xFFFFFFFFu : 0u;
+        hi[w] = r; hi[w + 1] = static_cast<int32_t>(r) < 0 ? 0xFFFFFFFFu : 0u;
+    }
+    ps2_hilo_store(ctx, lo, hi);
+}
+// PDIVBW: each word of rs by halfword 0 of rt; LO.w = quotients, HI.w = sext(16-bit remainders).
+static inline void ps2_pdivbw(R5900Context *ctx, __m128i rs, __m128i rt)
+{
+    alignas(16) int32_t a[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(a), rs);
+    const int32_t d = static_cast<int16_t>(_mm_cvtsi128_si32(rt) & 0xFFFF);
+    uint32_t lo[4], hi[4];
+    for (int w = 0; w < 4; ++w)
+    {
+        if (d == 0) { lo[w] = a[w] < 0 ? 1u : 0xFFFFFFFFu; hi[w] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(a[w]))); }
+        else if (d == -1 && a[w] == INT32_MIN) { lo[w] = static_cast<uint32_t>(INT32_MIN); hi[w] = 0u; }
+        else { lo[w] = static_cast<uint32_t>(a[w] / d); hi[w] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(a[w] % d))); }
+    }
+    ps2_hilo_store(ctx, lo, hi);
+}
+// PHMADH / PHMSBH: rd.w0 = LO.w0 = h1*h1 +/- h0*h0, rd.w1 = HI.w0 = h3,h2, rd.w2 = LO.w2 = h5,h4, rd.w3 = HI.w2 = h7,h6.
+static inline __m128i ps2_phmadh(R5900Context *ctx, __m128i rs, __m128i rt, bool subtract)
+{
+    alignas(16) int16_t a[8], b[8];
+    _mm_store_si128(reinterpret_cast<__m128i *>(a), rs);
+    _mm_store_si128(reinterpret_cast<__m128i *>(b), rt);
+    uint32_t lo[4], hi[4];
+    ps2_hilo_load(ctx, lo, hi);
+    uint32_t r[4];
+    for (int i = 0; i < 4; ++i)
+    {
+        const int32_t high = static_cast<int32_t>(a[2 * i + 1]) * b[2 * i + 1];
+        const int32_t low = static_cast<int32_t>(a[2 * i]) * b[2 * i];
+        r[i] = static_cast<uint32_t>(subtract ? high - low : high + low);
+    }
+    lo[0] = r[0]; hi[0] = r[1]; lo[2] = r[2]; hi[2] = r[3];
+    ps2_hilo_store(ctx, lo, hi);
+    return _mm_set_epi32(static_cast<int>(r[3]), static_cast<int>(r[2]), static_cast<int>(r[1]), static_cast<int>(r[0]));
+}
+static inline int32_t ps2_sat32(int64_t v) { return v > INT32_MAX ? INT32_MAX : v < INT32_MIN ? INT32_MIN : static_cast<int32_t>(v); }
+static inline int16_t ps2_sat16(int32_t v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : static_cast<int16_t>(v); }
+// PMFHL: 0 LW, 1 UW, 2 SLW, 3 LH, 4 SH.
+static inline __m128i ps2_pmfhl(const R5900Context *ctx, int fmt)
+{
+    uint32_t lo[4], hi[4];
+    ps2_hilo_load(ctx, lo, hi);
+    switch (fmt)
+    {
+    case 0: return _mm_set_epi32(static_cast<int>(hi[2]), static_cast<int>(lo[2]), static_cast<int>(hi[0]), static_cast<int>(lo[0]));
+    case 1: return _mm_set_epi32(static_cast<int>(hi[3]), static_cast<int>(lo[3]), static_cast<int>(hi[1]), static_cast<int>(lo[1]));
+    case 2:
+    {
+        const int64_t v0 = static_cast<int64_t>((static_cast<uint64_t>(hi[0]) << 32) | lo[0]);
+        const int64_t v1 = static_cast<int64_t>((static_cast<uint64_t>(hi[2]) << 32) | lo[2]);
+        return _mm_set_epi64x(ps2_sat32(v1), ps2_sat32(v0));
+    }
+    case 3:
+        return _mm_set_epi16(static_cast<short>(hi[3]), static_cast<short>(hi[2]), static_cast<short>(lo[3]), static_cast<short>(lo[2]),
+                             static_cast<short>(hi[1]), static_cast<short>(hi[0]), static_cast<short>(lo[1]), static_cast<short>(lo[0]));
+    default:
+        return _mm_set_epi16(ps2_sat16(static_cast<int32_t>(hi[3])), ps2_sat16(static_cast<int32_t>(hi[2])),
+                             ps2_sat16(static_cast<int32_t>(lo[3])), ps2_sat16(static_cast<int32_t>(lo[2])),
+                             ps2_sat16(static_cast<int32_t>(hi[1])), ps2_sat16(static_cast<int32_t>(hi[0])),
+                             ps2_sat16(static_cast<int32_t>(lo[1])), ps2_sat16(static_cast<int32_t>(lo[0])));
+    }
+}
+// PMTHL.LW: LO.w0 = rs.w0, HI.w0 = rs.w1, LO.w2 = rs.w2, HI.w2 = rs.w3.
+static inline void ps2_pmthl_lw(R5900Context *ctx, __m128i rs)
+{
+    alignas(16) uint32_t a[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(a), rs);
+    uint32_t lo[4], hi[4];
+    ps2_hilo_load(ctx, lo, hi);
+    lo[0] = a[0]; hi[0] = a[1]; lo[2] = a[2]; hi[2] = a[3];
+    ps2_hilo_store(ctx, lo, hi);
+}
+
 #endif // PS2_RUNTIME_MACROS_H
