@@ -86,6 +86,9 @@ namespace
     }
 }
 
+// LOCAL PATCH: set by the VIF1 thread while it runs a transfer that another transfer follows (PS2Memory::vif1ThreadMain).
+thread_local bool g_ps2DeferVu1Drain = false;
+
 void PS2Memory::processVIF0Data(uint32_t srcPhys, uint32_t sizeBytes)
 {
     if (sizeBytes == 0u || srcPhys >= PS2_RAM_SIZE)
@@ -500,13 +503,14 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
     }
     if (sizeBytes == 0u)
         return;
-    // VU1 runs started on worker threads take effect before the transfer ends.
+    // VU1 runs started on worker threads take effect before the transfer ends, unless the VIF1 thread defers that to
+    // the point where something looks (LOCAL PATCH: g_ps2DeferVu1Drain, see PS2Memory::vif1ThreadMain).
     struct DrainAtEnd
     {
         Vu1RunQueue *queue;
         ~DrainAtEnd()
         {
-            if (queue && queue->pending())
+            if (queue && queue->pending() && !g_ps2DeferVu1Drain)
                 queue->drain();
         }
     } drainAtEnd{m_vu1RunQueue};

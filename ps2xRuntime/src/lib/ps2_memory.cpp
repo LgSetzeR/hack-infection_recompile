@@ -12,6 +12,7 @@
 #include "runtime/gs/gs_pgs.h"
 #include "ps2_log.h"
 
+extern thread_local bool g_ps2DeferVu1Drain; // LOCAL PATCH: ps2_vif1_interpreter.cpp
 // LOCAL PATCH: PS2X_NO_GSPRIV_SYNC=1: a write to a GS privileged register (DISPFB, PMODE, DISPLAY, ... once per frame at the
 // flip) no longer makes the game's CPU wait for the whole VIF1 queue. The picture shown is taken by the vsync snapshot, in
 // submission order, so that wait is not needed for it. Measured as an A/B before it becomes the default.
@@ -2602,6 +2603,8 @@ void PS2Memory::vif1ThreadMain()
         if (job.marker)
         {
             // In order with the transfers, but not one of them: no counters, no DMA completion.
+            if (m_vu1RunQueue && m_vu1RunQueue->pending())
+                m_vu1RunQueue->drain(); // LOCAL PATCH: the VU1 runs of the transfers before it take effect first
             try
             {
                 job.marker();
@@ -2622,6 +2625,11 @@ void PS2Memory::vif1ThreadMain()
         dmaTrace("vif1-thread start bytes=%zu", job.data.size());
         m_vif1JobFbrst = job.fbrst;
         m_vif1JobRanVu1 = false;
+        // LOCAL PATCH: VU1 runs started on the worker threads stay in flight into the next transfer (draining them at
+        // the end of every transfer left the VIF1 thread waiting on the workers for each of the game's small kicks);
+        // they take effect before a marker, and before this thread reports the queue done. PS2X_VU1_DRAIN_EACH=1: old.
+        static const bool s_drainEach = std::getenv("PS2X_VU1_DRAIN_EACH") != nullptr;
+        g_ps2DeferVu1Drain = !s_drainEach;
         try
         {
             if (!job.data.empty())
@@ -2638,6 +2646,17 @@ void PS2Memory::vif1ThreadMain()
         if (timed)
             noteVif1ThreadBusy(start);
         returnDmaBuffer(std::move(job.data));
+        g_ps2DeferVu1Drain = false;
+        if (m_vu1RunQueue && m_vu1RunQueue->pending())
+        {
+            bool another = false;
+            {
+                std::lock_guard<std::mutex> lock(m_vif1Mutex);
+                another = !m_vif1Jobs.empty() && !m_vif1Jobs.front().marker;
+            }
+            if (!another)
+                m_vu1RunQueue->drain();
+        }
         dmaTrace("vif1-thread done");
         bool idle = false;
         {
@@ -2763,6 +2782,7 @@ std::vector<std::pair<uintptr_t, uint64_t>> ps2x_takeVif1WaitCallers()
     }
     return out;
 }
+
 
 std::atomic<uint64_t> g_ps2Vif1EeWaitNs{0};   // the EE thread blocked in syncVif1 waiting for the VIF1 thread
 std::atomic<uint64_t> g_ps2Vif1OtherWaitNs{0}; // any other thread (window/present) waiting there
