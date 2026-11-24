@@ -149,6 +149,15 @@ void VU1Interpreter::Parallel::workerMain()
 {
     ThreadNaming::SetCurrentThreadName("VU1 worker");
     ps2x::sysstats::startProfilerForCurrentThread("VU1 worker");
+    ps2x::sysstats::raiseCurrentThreadPriority("VU1 worker");
+    // LOCAL PATCH: runs are ~10 us each and come tens of thousands a second (.hack in Mac Anu): a worker that slept
+    // took far longer to wake than the run takes, and the VIF1 thread waited for it (40% of its time). Spin for about a
+    // millisecond (PS2X_VU1_SPIN pauses) before sleeping.
+    static const uint32_t s_spin = []()
+    {
+        const char *v = std::getenv("PS2X_VU1_SPIN");
+        return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 65536u;
+    }();
     uint32_t idle = 0;
     while (!stop.load(std::memory_order_acquire))
     {
@@ -158,7 +167,7 @@ void VU1Interpreter::Parallel::workerMain()
             continue;
         }
         // Runs come in bursts (one per MSCAL/MSCNT of a chain): spin a little before sleeping.
-        if (++idle < 4096u)
+        if (++idle < s_spin)
         {
             cpuPause();
             continue;

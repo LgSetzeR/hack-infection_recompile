@@ -1402,7 +1402,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     // the queue either. .hack waited a whole frame of VU1 work here once a frame (D1_QWC): 21 fps instead of 30 in
     // heavy scenes, and the event voices starved. PS2X_VIF1_SETUP_SYNC=1 restores the wait.
     static const bool s_setupSync = std::getenv("PS2X_VIF1_SETUP_SYNC") != nullptr;
-    const bool channelSetup = m_vif1FastComplete && !s_setupSync && address >= 0x10009010u && address < 0x10009090u;
+    // D_STAT too: with fast completion the channels' done bits are set on this thread when a transfer is queued (and
+    // reading D_STAT does not wait either), so acknowledging them (once a frame in .hack) need not wait for the queue.
+    const bool channelSetup = m_vif1FastComplete && !s_setupSync &&
+                              ((address >= 0x10009010u && address < 0x10009090u) || address == 0x1000E010u);
     if (m_vif1Async && !channelSetup && (vif1SyncAddress(address) || (isGsPrivReg(address) && !s_noGsPrivSync)) &&
         !(address == 0x10009000u && (value & 0x100u) != 0u))
         SYNC_VIF1_AT(address);
