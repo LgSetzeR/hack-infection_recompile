@@ -1036,7 +1036,10 @@ bool VU1Interpreter::runInParallel(bool mscal, uint8_t *vuCode, uint32_t codeSiz
         if (!program)
             refusal = 4;
         else if (!inputs)
+        {
             refusal = 5;
+            ps2x::vu1c::noteEntryMiss(entryPc); // LOCAL PATCH: PS2X_VU1_JR_LOG, for vu1rec.py --jr-targets
+        }
     }
     if (refusal == 0)
     {
@@ -1096,4 +1099,16 @@ void ps2x::vu1c::noteJumpMiss(uint32_t pc, uint32_t target)
     std::lock_guard<std::mutex> lock(s_mutex);
     if (s_seen.insert((pc << 16) | target).second)
         std::fprintf(stderr, "[vu1-jr] %04x %04x\n", pc, target);
+}
+
+void ps2x::vu1c::noteEntryMiss(uint32_t pc)
+{
+    static const bool s_log = std::getenv("PS2X_VU1_JR_LOG") != nullptr;
+    if (!s_log)
+        return;
+    static std::mutex s_mutex;
+    static std::set<uint32_t> s_seen;
+    std::lock_guard<std::mutex> lock(s_mutex);
+    if (s_seen.insert(pc).second)
+        std::fprintf(stderr, "[vu1-entry] %04x\n", pc);
 }

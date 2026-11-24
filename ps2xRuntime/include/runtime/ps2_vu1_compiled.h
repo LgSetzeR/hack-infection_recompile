@@ -1381,6 +1381,7 @@ namespace ps2x::vu1c
     // LOCAL PATCH: a run ahead met a JR/JALR target its program was not translated to expect (vu1rec.py
     // --jr-targets); PS2X_VU1_JR_LOG prints each pair once, for the next translation.
     void noteJumpMiss(uint32_t pc, uint32_t target);
+    void noteEntryMiss(uint32_t pc); // an MSCAL/MSCNT entry the program has no inputs for (PS2X_VU1_JR_LOG)
 
     enum : uint8_t
     {

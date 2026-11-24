@@ -866,6 +866,8 @@ uint32_t PS2Memory::read32(uint32_t address)
             uint64_t val = gs_regs.csr.load();
             return (uint32_t)(val >> (off * 8));
         }
+        if (uint64_t shadow = 0; readGsPrivShadow(address, shadow))
+            return (uint32_t)(shadow >> (off * 8));
         SYNC_VIF1_AT(address);
         uint64_t *reg = gsRegPtr(gs_regs, address);
         if (!reg)
@@ -913,6 +915,8 @@ uint64_t PS2Memory::read64(uint32_t address)
         {
             return gs_regs.csr.load();
         }
+        if (uint64_t shadow = 0; readGsPrivShadow(address, shadow))
+            return shadow;
         SYNC_VIF1_AT(address);
         uint64_t *reg = gsRegPtr(gs_regs, address);
         return reg ? *reg : 0;
@@ -1073,6 +1077,9 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         dmaTrace("gs-priv w32 %08x=%08x", address, value);
+        if (regOff != kGsCsrRegOffset &&
+            queueGsPrivWrite(address, 0xFFFFFFFFull << (off * 8u), static_cast<uint64_t>(value) << (off * 8u)))
+            return;
         if (regOff != kGsCsrRegOffset && !s_noGsPrivSync)
             SYNC_VIF1_AT(address);
         if (regOff == kGsCsrRegOffset)
@@ -1083,6 +1090,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
             if (off == 0u && (value & 0x200u) != 0u) // CSR.RESET: the PCSX2 GS resets its GIF/draw state like the real one
             {
                 SYNC_VIF1_AT(address);
+                m_gsPrivShadow.clear();
                 ps2x::pgs::resetGs();
             }
         }
@@ -1140,6 +1148,8 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
     {
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         dmaTrace("gs-priv w64 %08x=%016llx", address, static_cast<unsigned long long>(value));
+        if (regOff != kGsCsrRegOffset && queueGsPrivWrite(address, ~0ull, value))
+            return;
         if (regOff != kGsCsrRegOffset && !s_noGsPrivSync)
             SYNC_VIF1_AT(address);
         if (regOff == kGsCsrRegOffset)
@@ -1150,6 +1160,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
             if ((value & 0x200u) != 0u)
             {
                 SYNC_VIF1_AT(address);
+                m_gsPrivShadow.clear();
                 ps2x::pgs::resetGs();
             }
         }
@@ -1662,7 +1673,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     // hold thousands of tags (Devil Kings' skinned characters use ~2000 each).
                     const int kMaxChainTags = 1 << 20;
                     const size_t kMaxChainBytes = 64u * 1024u * 1024u;
-                    std::vector<uint8_t> chainBuf;
+                    std::vector<uint8_t> chainBuf = takeDmaBuffer();
                     // Frame chains run to megabytes: start at the channel's previous size.
                     const uint32_t channelIndex = ((channelBase >> 12) - 0x8u) & 0xFu;
                     size_t &lastChainBytes = m_lastChainBytes[channelIndex < 10u ? channelIndex : 0u];
@@ -2508,6 +2519,7 @@ void PS2Memory::queueVif1Transfers()
                 const uint8_t *base = pending.fromScratchpad ? m_scratchpad : m_rdram;
                 const uint32_t size = pending.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
                 uint64_t bytesLeft = static_cast<uint64_t>(pending.qwc) * 16u;
+                job.data = takeDmaBuffer();
                 job.data.reserve(static_cast<size_t>(bytesLeft));
                 while (bytesLeft > 0u)
                 {
@@ -2625,6 +2637,7 @@ void PS2Memory::vif1ThreadMain()
         }
         if (timed)
             noteVif1ThreadBusy(start);
+        returnDmaBuffer(std::move(job.data));
         dmaTrace("vif1-thread done");
         bool idle = false;
         {
@@ -2754,6 +2767,59 @@ std::vector<std::pair<uintptr_t, uint64_t>> ps2x_takeVif1WaitCallers()
 std::atomic<uint64_t> g_ps2Vif1EeWaitNs{0};   // the EE thread blocked in syncVif1 waiting for the VIF1 thread
 std::atomic<uint64_t> g_ps2Vif1OtherWaitNs{0}; // any other thread (window/present) waiting there
 std::atomic<uint64_t> g_ps2Vif1IdleNs{0};     // the VIF1 thread idle, waiting for work from the EE
+
+std::vector<uint8_t> PS2Memory::takeDmaBuffer()
+{
+    std::lock_guard<std::mutex> lock(m_dmaBufPoolMutex);
+    if (m_dmaBufPool.empty())
+        return {};
+    std::vector<uint8_t> buffer = std::move(m_dmaBufPool.back());
+    m_dmaBufPool.pop_back();
+    buffer.clear(); // keeps the capacity
+    return buffer;
+}
+
+void PS2Memory::returnDmaBuffer(std::vector<uint8_t> &&buffer)
+{
+    if (buffer.capacity() < 4096u || buffer.capacity() > 64u * 1024u * 1024u)
+        return;
+    std::lock_guard<std::mutex> lock(m_dmaBufPoolMutex);
+    if (m_dmaBufPool.size() < 8u)
+        m_dmaBufPool.push_back(std::move(buffer));
+}
+
+bool PS2Memory::queueGsPrivWrite(uint32_t address, uint64_t mask, uint64_t value)
+{
+    // The display registers (DISPFB, DISPLAY, PMODE...) are read by the VIF1 thread at each vsync, in queue order: queued
+    // there, a write lands after the drawing before it, as the blocking wait made sure, without stopping the game
+    // (10% of the game thread in .hack, once a frame). PS2X_GSPRIV_SYNC=1 restores the wait.
+    static const bool s_sync = std::getenv("PS2X_GSPRIV_SYNC") != nullptr;
+    if (!m_vif1Async || s_sync || s_noGsPrivSync || ((address - PS2_GS_PRIV_REG_BASE) & 0x1000u) != 0u)
+        return false; // CSR, IMR, BUSDIR, SIGLBLID: the old way (the GS itself writes some of them)
+    uint64_t *reg = gsRegPtr(gs_regs, address);
+    if (!reg)
+        return false;
+    const uint32_t key = address & ~7u;
+    auto it = m_gsPrivShadow.find(key);
+    if (it == m_gsPrivShadow.end())
+    {
+        syncVif1For(address); // once per register: from then on the shadow holds what the EE wrote
+        it = m_gsPrivShadow.emplace(key, *reg).first;
+    }
+    const uint64_t merged = (it->second & ~mask) | (value & mask);
+    it->second = merged;
+    queueVif1Marker([reg, merged]() { *reg = merged; });
+    return true;
+}
+
+bool PS2Memory::readGsPrivShadow(uint32_t address, uint64_t &value) const
+{
+    const auto it = m_gsPrivShadow.find(address & ~7u);
+    if (it == m_gsPrivShadow.end())
+        return false;
+    value = it->second;
+    return true;
+}
 
 void PS2Memory::queueVif1Marker(std::function<void()> marker)
 {

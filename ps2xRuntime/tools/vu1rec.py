@@ -543,6 +543,9 @@ def clip_bits_read(p):
 # computed jumps are known to take. Entry analysis then follows only those, and the translated code makes a run started
 # ahead of the ones before it (Exec::restrictJumps) hand off at any other target, so it runs again in order.
 JR_TARGETS = {}
+# LOCAL PATCH: MSCAL start addresses besides PC 0 and the pairs after an E bit ("[vu1-entry] <pc>" lines in the same
+# file, as PS2X_VU1_JR_LOG prints them): entries too, so their runs may start ahead.
+EXTRA_ENTRIES = set()
 
 
 def entry_inputs(labels, all_pairs, entry, limit=300000):
@@ -697,7 +700,7 @@ def run_entries(labels, all_pairs):
     if not JR_TARGETS and any(not q.i_bit and q.op_hi in (0x24, 0x25) for q in labels.values()):
         return {}
     # LOCAL PATCH: P (MFP, the EFU ops, WAITP) is tracked by entry_inputs ('p'); the runtime checks and merges it.
-    roots = {0} | {(pc + 16) & 0x3FFF for pc, q in labels.items() if q.e_bit}
+    roots = {0} | {(pc + 16) & 0x3FFF for pc, q in labels.items() if q.e_bit} | EXTRA_ENTRIES
     result = {}
     for entry in sorted(pc for pc in roots if pc in labels):
         inputs = entry_inputs(labels, all_pairs, entry)
@@ -1940,6 +1943,9 @@ def main():
     for arg in [a for a in args if a.startswith('--jr-targets=')]:
         with open(arg.split('=', 1)[1]) as file:
             for line in file:
+                if '[vu1-entry]' in line:
+                    EXTRA_ENTRIES.add(int(line.split()[-1], 16))
+                    continue
                 fields = line.replace('[vu1-jr]', '').split()
                 if len(fields) >= 2:
                     JR_TARGETS.setdefault(int(fields[0], 16), set()).add(int(fields[1], 16))

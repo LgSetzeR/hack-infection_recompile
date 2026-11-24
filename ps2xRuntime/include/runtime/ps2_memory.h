@@ -409,6 +409,10 @@ public:
     // LOCAL PATCH: runs `marker` on the VIF1 thread once every transfer queued before this call has been processed
     // (immediately when VIF1 is synchronous). It does not make the caller wait and does not count as a transfer.
     void queueVif1Marker(std::function<void()> marker);
+    // LOCAL PATCH: a GS privileged register write (not CSR) from the EE queued behind the VIF1 work in flight instead of
+    // waiting for it; the EE reads its own writes back from m_gsPrivShadow. False: do it the blocking way.
+    bool queueGsPrivWrite(uint32_t address, uint64_t mask, uint64_t value);
+    bool readGsPrivShadow(uint32_t address, uint64_t &value) const;
     // Completes the queued VIF1 transfers if they have all finished, without waiting.
     void pollVif1();
     // Stops the VIF1 thread (before the VU1 and GS it drives go away).
@@ -464,7 +468,14 @@ public:
     std::atomic<uint64_t> m_vu1CodeGeneration{0};
     // I/O registers
     std::unordered_map<uint32_t, uint32_t> m_ioRegisters;
-    bool m_gifStatFqcMaybeSet = true; // LOCAL PATCH: advanceEeTimers clears GIF_STAT.FQC only after it may have been set
+    bool m_gifStatFqcMaybeSet = true;
+    std::unordered_map<uint32_t, uint64_t> m_gsPrivShadow; // LOCAL PATCH: EE thread only (queueGsPrivWrite)
+    // LOCAL PATCH: DMA copy buffers the VIF1 thread is done with, reused by the next transfers (a fresh multi-megabyte
+    // buffer per kick cost the game thread page faults and frees, ~8%).
+    std::vector<std::vector<uint8_t>> m_dmaBufPool;
+    std::mutex m_dmaBufPoolMutex;
+    std::vector<uint8_t> takeDmaBuffer();
+    void returnDmaBuffer(std::vector<uint8_t> &&buffer); // LOCAL PATCH: advanceEeTimers clears GIF_STAT.FQC only after it may have been set
 
     // Registers
     GSRegisters gs_regs;
