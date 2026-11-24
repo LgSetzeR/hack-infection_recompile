@@ -1,10 +1,16 @@
 [vu1-entry] 0170
+[vu1-entry] 0a40
+[vu1-entry] 2078
+[vu1-entry] 2198
+[vu1-entry] 27d0
 [vu1-jr] 01c0 0318
 [vu1-jr] 01c0 07f0
 [vu1-jr] 0a90 0aa0
 [vu1-jr] 0a90 0c08
+[vu1-jr] 1378 13b8
 [vu1-jr] 1378 13e0
 [vu1-jr] 1378 1408
+[vu1-jr] 13a8 13b8
 [vu1-jr] 13a8 13e0
 [vu1-jr] 13a8 1408
 [vu1-jr] 1470 0f88
@@ -14,6 +20,10 @@
 [vu1-jr] 1470 1088
 [vu1-jr] 1470 10c8
 [vu1-jr] 2068 2710
+[vu1-jr] 2068 27c0
+[vu1-jr] 3988 36c0
+[vu1-jr] 3988 36e8
 [vu1-jr] 3a20 3a68
 [vu1-jr] 3a40 3a68
 [vu1-jr] 3ab8 37f0
+[vu1-jr] 3ab8 3830

@@ -13,7 +13,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -101,6 +103,7 @@ namespace ps2x::pgs
                 bool pending = false;
                 uint64_t timeline = 0;
                 uint32_t zbp = 0, zpsm = 0, fbw = 0, width = 0, height = 0;
+                size_t offset = 0, size = 0;
             } depthRead;
         };
 
@@ -290,11 +293,19 @@ namespace ps2x::pgs
             s.frame.resize(count * 4u);
             uint32_t *dst = reinterpret_cast<uint32_t *>(s.frame.data());
             const bool bgra = slot.format == VK_FORMAT_B8G8R8A8_UNORM || slot.format == VK_FORMAT_B8G8R8A8_SRGB;
-            for (size_t i = 0; i < count; ++i)
+            // Two plain loops (no per-pixel branch) so the compiler vectorises them: 18 MB a frame at 4x.
+            if (bgra)
             {
-                const uint32_t pixel = src[i];
-                dst[i] = bgra ? (((pixel >> 16) & 0xFFu) | (pixel & 0xFF00u) | ((pixel & 0xFFu) << 16) | 0xFF000000u)
-                              : (pixel | 0xFF000000u);
+                for (size_t i = 0; i < count; ++i)
+                {
+                    const uint32_t pixel = src[i];
+                    dst[i] = ((pixel >> 16) & 0xFFu) | (pixel & 0xFF00u) | ((pixel & 0xFFu) << 16) | 0xFF000000u;
+                }
+            }
+            else
+            {
+                for (size_t i = 0; i < count; ++i)
+                    dst[i] = src[i] | 0xFF000000u;
             }
             s.device.unmap_host_buffer(*slot.buffer, MEMORY_ACCESS_READ_BIT);
             s.frameWidth = slot.width;
@@ -400,6 +411,52 @@ namespace ps2x::pgs
         ps2PostfxPutDepth(depth.data(), outWidth, outHeight);
     }
 
+    // LOCAL PATCH: one depth decode at a time on its own thread; a frame that finds it busy is skipped.
+    void decodeDepthAsync(const uint8_t *vram, size_t offset, size_t size, uint32_t zbp, uint32_t zpsm, uint32_t fbw,
+                          uint32_t width, uint32_t height)
+    {
+        struct Decoder
+        {
+            std::mutex mutex;
+            std::condition_variable cv;
+            std::vector<uint8_t> vram = std::vector<uint8_t>(4u * 1024u * 1024u);
+            bool busy = false;
+            uint32_t zbp = 0, zpsm = 0, fbw = 0, width = 0, height = 0;
+            Decoder()
+            {
+                std::thread([this]()
+                {
+                    for (;;)
+                    {
+                        std::unique_lock<std::mutex> lock(mutex);
+                        cv.wait(lock, [this]() { return busy; });
+                        const uint32_t z = zbp, psm = zpsm, w = fbw, wd = width, ht = height;
+                        lock.unlock();
+                        decodeDepth(vram.data(), z, psm, w, wd, ht);
+                        lock.lock();
+                        busy = false;
+                    }
+                }).detach();
+            }
+        };
+        static Decoder *decoder = new Decoder(); // never destroyed: its thread runs until the process ends
+        {
+            std::lock_guard<std::mutex> lock(decoder->mutex);
+            if (decoder->busy)
+                return;
+            offset = std::min<size_t>(offset, decoder->vram.size());
+            size = std::min(size, decoder->vram.size() - offset);
+            std::memcpy(decoder->vram.data() + offset, vram + offset, size);
+            decoder->zbp = zbp;
+            decoder->zpsm = zpsm;
+            decoder->fbw = fbw;
+            decoder->width = width;
+            decoder->height = height;
+            decoder->busy = true;
+        }
+        decoder->cv.notify_one();
+    }
+
     void readDepthLocked(State &s)
     {
         const auto &regs = s.gs.get_register_state();
@@ -421,7 +478,8 @@ namespace ps2x::pgs
             if (!vram)
                 return;
             read.pending = false;
-            decodeDepth(vram, read.zbp, read.zpsm, read.fbw, read.width, read.height);
+            // The decode runs on a helper thread (it was 3-5% of this one): only the Z pages are copied here.
+            decodeDepthAsync(vram, read.offset, read.size, read.zbp, read.zpsm, read.fbw, read.width, read.height);
         }
         if (width < 16u || height < 16u)
             return;
@@ -432,6 +490,8 @@ namespace ps2x::pgs
         if (size == 0u)
             return;
         read.timeline = s.gs.request_vram_read(offset, size);
+        read.offset = offset;
+        read.size = size;
         read.zbp = zbuf.ZBP;
         read.zpsm = zpsm;
         read.fbw = fbw;
