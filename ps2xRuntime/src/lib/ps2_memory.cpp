@@ -2867,6 +2867,55 @@ void PS2Memory::queueVif1Marker(std::function<void()> marker)
     m_vif1WorkCv.notify_one();
 }
 
+void PS2Memory::queueVif1VsyncMarker(std::function<void()> marker)
+{
+    if (!m_vif1Async || t_onVif1Thread)
+    {
+        queueVif1Marker(std::move(marker));
+        return;
+    }
+    static const size_t s_maxAhead = []()
+    {
+        const char *v = std::getenv("PS2X_VIF1_MAX_AHEAD");
+        return v ? static_cast<size_t>(std::max(1, std::atoi(v))) : size_t(2);
+    }();
+    queueVif1Marker(std::move(marker));
+    uint64_t target = 0u;
+    {
+        std::lock_guard<std::mutex> lock(m_vif1Mutex);
+        m_vif1VsyncMarkers.push_back(m_vif1MarkersQueued);
+        while (!m_vif1VsyncMarkers.empty() && m_vif1VsyncMarkers.front() <= m_vif1MarkersDone)
+            m_vif1VsyncMarkers.pop_front();
+        if (m_vif1VsyncMarkers.size() <= s_maxAhead)
+            return;
+        target = m_vif1VsyncMarkers[m_vif1VsyncMarkers.size() - 1u - s_maxAhead];
+    }
+    // Too far ahead: wait (running the IOP like any other wait) until the VIF1 thread reached that older vblank.
+    std::unique_lock<std::mutex> lock(m_vif1Mutex);
+    auto reached = [this, target]() { return m_vif1Stop || m_vif1MarkersDone >= target; };
+    const bool hookOwner = std::this_thread::get_id() == m_vif1Owner;
+    const auto start = std::chrono::steady_clock::now();
+    while (!reached())
+    {
+        if (m_vif1WaitHook && hookOwner && !t_inVif1WaitHook)
+        {
+            lock.unlock();
+            t_inVif1WaitHook = true;
+            m_vif1WaitHook();
+            t_inVif1WaitHook = false;
+            lock.lock();
+            if (reached())
+                break;
+            m_vif1DoneCv.wait_for(lock, std::chrono::microseconds(500), reached);
+        }
+        else
+            m_vif1DoneCv.wait(lock, reached);
+    }
+    g_ps2Vif1EeWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - start).count()),
+                                std::memory_order_relaxed);
+}
+
 void PS2Memory::syncVif1For(uint32_t reason)
 {
     t_syncAddress = reason;

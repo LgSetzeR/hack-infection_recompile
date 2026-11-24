@@ -2478,7 +2478,7 @@ void EeScheduler::processEvent(const EeEvent &event)
                 // and shows 59.8 distinct frames a second; the PCSX2 path showed ~50 with ~10 repeats.
                 // PS2X_PCSX2_WINDOW_SNAPSHOT=1 = the old way.
                 m_runtime.gs().setVblankDriven(true);
-                m_runtime.memory().queueVif1Marker([]() { ps2x::pgs::vsync(); });
+                m_runtime.memory().queueVif1VsyncMarker([]() { ps2x::pgs::vsync(); });
             }
             else
                 m_runtime.memory().queueVif1Marker(m_runtime.gs().prepareFrameEndPresent());

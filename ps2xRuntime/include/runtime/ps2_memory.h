@@ -409,6 +409,10 @@ public:
     // LOCAL PATCH: runs `marker` on the VIF1 thread once every transfer queued before this call has been processed
     // (immediately when VIF1 is synchronous). It does not make the caller wait and does not count as a transfer.
     void queueVif1Marker(std::function<void()> marker);
+    // LOCAL PATCH: the vblank snapshot marker; also keeps the game at most PS2X_VIF1_MAX_AHEAD vblanks (default 2, one
+    // .hack frame) ahead of the VIF1 thread, so the picture (and the response to input) does not fall behind.
+    void queueVif1VsyncMarker(std::function<void()> marker);
+    std::deque<uint64_t> m_vif1VsyncMarkers;
     // LOCAL PATCH: a GS privileged register write (not CSR) from the EE queued behind the VIF1 work in flight instead of
     // waiting for it; the EE reads its own writes back from m_gsPrivShadow. False: do it the blocking way.
     bool queueGsPrivWrite(uint32_t address, uint64_t mask, uint64_t value);
