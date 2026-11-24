@@ -88,6 +88,7 @@ namespace
 
 // LOCAL PATCH: set by the VIF1 thread while it runs a transfer that another transfer follows (PS2Memory::vif1ThreadMain).
 thread_local bool g_ps2DeferVu1Drain = false;
+extern thread_local int g_ps2Vu1DrainReason; // LOCAL PATCH: ps2_vu1_parallel.cpp (why the next drain() waits)
 
 void PS2Memory::processVIF0Data(uint32_t srcPhys, uint32_t sizeBytes)
 {
@@ -511,7 +512,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         ~DrainAtEnd()
         {
             if (queue && queue->pending() && !g_ps2DeferVu1Drain)
+            {
+                g_ps2Vu1DrainReason = 8;
                 queue->drain();
+            }
         }
     } drainAtEnd{m_vu1RunQueue};
     const bool runsQueued = m_vu1RunQueue != nullptr;
@@ -689,7 +693,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         {
             // VIF command docs: MSKPATH3 uses IMMEDIATE bit 15.
             if (runsQueued && m_vu1RunQueue->pending())
+            {
+                g_ps2Vu1DrainReason = 5;
                 m_vu1RunQueue->drain();
+            }
             const bool wasMasked = m_path3Masked;
             m_path3Masked = (imm & 0x8000u) != 0u;
             if (wasMasked && !m_path3Masked)
@@ -790,7 +797,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 if (pos + copyBytes <= sizeBytes && std::memcmp(m_vu1Code + destAddr, data + pos, copyBytes) != 0)
                 {
                     if (runsQueued && m_vu1RunQueue->pending())
+                    {
+                        g_ps2Vu1DrainReason = 6;
                         m_vu1RunQueue->drain();
+                    }
                     std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
                     markVU1CodeModified();
                 }
@@ -1002,7 +1012,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             {
                 // This path keeps masked lanes of what is there: no runs may be pending.
                 if (runsQueued && m_vu1RunQueue->pending())
+                {
+                    g_ps2Vu1DrainReason = maskEnable ? 4 : (vif1_regs.mode & 3u) != 0u ? 10 : 11;
                     m_vu1RunQueue->drain();
+                }
                 const uint8_t *srcBase = data + pos;
                 uint32_t srcIndex = 0u;
                 for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)

@@ -543,8 +543,41 @@ namespace
         }
     }
 
+    // LOCAL PATCH: frame rate. ccSystem::SetFrameRate(this, vsyncsPerFrame): 1 = 60 fps (desktop, title, demo), 2 = 30
+    // fps (The World: ccSetupNewGame and the event scripts). ccSystem::Ctrl waits that many vsyncs per frame. Field logic
+    // (movement, AI, effects, counters) advances a fixed step per frame, so forcing 1 there makes the game run twice as
+    // fast: PS2X_DOTHACK_FPS=60 is a benchmark (can the port draw The World at 60?) until that logic is compensated.
+    constexpr uint32_t kSetFrameRate = 0x0010AD00u;
+    PS2Runtime::RecompiledFunction g_origSetFrameRate = nullptr;
+    int g_requestedFrameRate = 0; // what the game asked for last
+    void hookSetFrameRate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const bool s_force60 = []()
+        {
+            const char *v = std::getenv("PS2X_DOTHACK_FPS");
+            return v && std::atoi(v) >= 60;
+        }();
+        const int requested = static_cast<int>(GPR_U32(ctx, 5));
+        const int applied = (s_force60 && requested > 1) ? 1 : requested;
+        if (requested != g_requestedFrameRate)
+        {
+            std::fprintf(stderr, "[dothack] frame rate: the game asks for %d vsync(s) per frame (%s, from %08x)%s\n",
+                         requested, requested <= 1 ? "60 fps" : requested == 2 ? "30 fps" : "slower",
+                         GPR_U32(ctx, 31), applied != requested ? " -> forced to 1 (PS2X_DOTHACK_FPS=60)" : "");
+            g_requestedFrameRate = requested;
+        }
+        if (applied != requested)
+            SET_GPR_U32(ctx, 5, static_cast<uint32_t>(applied));
+        g_origSetFrameRate(rdram, ctx, runtime);
+    }
+
     void applyDothackInfection(PS2Runtime &runtime)
     {
+        if (!g_origSetFrameRate)
+        {
+            g_origSetFrameRate = runtime.lookupFunction(kSetFrameRate);
+            runtime.replaceFunction(kSetFrameRate, &hookSetFrameRate);
+        }
         {
             if (ps2xWidescreenFactor() < 0.999f && !g_origSetViewScreenClip)
             {

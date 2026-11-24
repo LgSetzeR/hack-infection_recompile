@@ -2741,7 +2741,10 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    if (!hasFunction(targetPc))
+    // LOCAL PATCH: one lookup per call (hasFunction() and lookupFunction() each searched the table: 3% of the game
+    // thread in .hack).
+    RecompiledFunction targetFn = findFunction(targetPc);
+    if (!targetFn)
     {
         reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
 
@@ -2763,7 +2766,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    RecompiledFunction targetFn = lookupFunction(targetPc);
+    pushDispatchPc(targetPc);
     const uint32_t entryPc = ctx->pc;
     targetFn(rdram, ctx, this);
 
@@ -3432,6 +3435,13 @@ uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    // LOCAL PATCH: scratchpad fast path (.hack keeps work data there; read32() checked every region first).
+    if (vaddr - PS2_SCRATCHPAD_BASE < PS2_SCRATCHPAD_SIZE && (vaddr & 3u) == 0u)
+    {
+        uint32_t value;
+        std::memcpy(&value, m_memory.getScratchpad() + (vaddr - PS2_SCRATCHPAD_BASE), sizeof(value));
+        return value;
+    }
     try
     {
         return m_memory.read32(vaddr);
@@ -3445,6 +3455,13 @@ uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    // LOCAL PATCH: scratchpad fast path (.hack keeps work data there; read64() checked every region first).
+    if (vaddr - PS2_SCRATCHPAD_BASE < PS2_SCRATCHPAD_SIZE && (vaddr & 7u) == 0u)
+    {
+        uint64_t value;
+        std::memcpy(&value, m_memory.getScratchpad() + (vaddr - PS2_SCRATCHPAD_BASE), sizeof(value));
+        return value;
+    }
     try
     {
         return m_memory.read64(vaddr);
@@ -3458,6 +3475,9 @@ uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    // LOCAL PATCH: scratchpad fast path.
+    if (vaddr - PS2_SCRATCHPAD_BASE < PS2_SCRATCHPAD_SIZE && (vaddr & 15u) == 0u)
+        return _mm_loadu_si128(reinterpret_cast<const __m128i *>(m_memory.getScratchpad() + (vaddr - PS2_SCRATCHPAD_BASE)));
     try
     {
         return m_memory.read128(vaddr);
@@ -3497,6 +3517,13 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
 {
+    // LOCAL PATCH: scratchpad fast path (plain memory, as write32() treats it).
+    if (vaddr - PS2_SCRATCHPAD_BASE < PS2_SCRATCHPAD_SIZE && (vaddr & 3u) == 0u)
+    {
+        ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
+        std::memcpy(m_memory.getScratchpad() + (vaddr - PS2_SCRATCHPAD_BASE), &value, sizeof(value));
+        return;
+    }
     ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
     try
     {
@@ -3511,6 +3538,13 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value)
 {
+    // LOCAL PATCH: scratchpad fast path (plain memory, as write64() treats it).
+    if (vaddr - PS2_SCRATCHPAD_BASE < PS2_SCRATCHPAD_SIZE && (vaddr & 7u) == 0u)
+    {
+        ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
+        std::memcpy(m_memory.getScratchpad() + (vaddr - PS2_SCRATCHPAD_BASE), &value, sizeof(value));
+        return;
+    }
     ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
     try
     {

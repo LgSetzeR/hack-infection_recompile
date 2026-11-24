@@ -13,6 +13,7 @@
 #include "ps2_log.h"
 
 extern thread_local bool g_ps2DeferVu1Drain; // LOCAL PATCH: ps2_vif1_interpreter.cpp
+extern thread_local int g_ps2Vu1DrainReason; // LOCAL PATCH: ps2_vu1_parallel.cpp
 // LOCAL PATCH: PS2X_NO_GSPRIV_SYNC=1: a write to a GS privileged register (DISPFB, PMODE, DISPLAY, ... once per frame at the
 // flip) no longer makes the game's CPU wait for the whole VIF1 queue. The picture shown is taken by the vsync snapshot, in
 // submission order, so that wait is not needed for it. Measured as an A/B before it becomes the default.
@@ -431,6 +432,7 @@ bool PS2Memory::initialize(size_t ramSize)
     {
         std::lock_guard<std::mutex> lock(m_completedDmacMutex);
         m_completedDmacCauses.clear();
+        m_completedDmacPending.store(false, std::memory_order_release);
     }
     m_codeRegions.clear();
     m_path3Masked = false;
@@ -508,6 +510,9 @@ bool PS2Memory::initialize(size_t ramSize)
 void PS2Memory::resetEeTimers() noexcept
 {
     m_eeTimers = {};
+    m_eeTimerPending = 0u;
+    m_eeTimerFlushAt = 0u;
+    m_eeTimerIrqPending = 0u;
 }
 
 uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
@@ -529,8 +534,25 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
         m_gifStatFqcMaybeSet = false;
     }
 
-    uint32_t interruptMask = 0u;
-    for (size_t index = 0; index < m_eeTimers.size(); ++index)
+    m_eeTimerPending += eeCycles;
+    if (m_eeTimerPending < m_eeTimerFlushAt)
+    {
+        const uint32_t raised = m_eeTimerIrqPending;
+        m_eeTimerIrqPending = 0u;
+        return raised;
+    }
+    return flushEeTimers();
+}
+
+uint32_t PS2Memory::flushEeTimers() noexcept
+{
+    // Up to ~28 us of EE time per batch; never past the cycle where the nearest timer interrupt is due.
+    constexpr uint64_t kMaxTimerBatch = 8192u;
+    const uint64_t eeCycles = m_eeTimerPending;
+    m_eeTimerPending = 0u;
+    uint32_t interruptMask = m_eeTimerIrqPending;
+    m_eeTimerIrqPending = 0u;
+    for (size_t index = 0; eeCycles != 0u && index < m_eeTimers.size(); ++index)
     {
         EeTimer &timer = m_eeTimers[index];
         if ((timer.mode & kEeTimerModeCue) == 0u)
@@ -589,6 +611,7 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
             interruptMask |= 1u << index;
         }
     }
+    m_eeTimerFlushAt = std::min<uint64_t>(cyclesUntilNextEeTimerInterrupt(), kMaxTimerBatch);
     return interruptMask;
 }
 
@@ -631,6 +654,9 @@ uint64_t PS2Memory::cyclesUntilNextEeTimerInterrupt() const noexcept
         const uint64_t cycles = (numerator + clockHz - 1u) / clockHz;
         nearest = std::min(nearest, std::max<uint64_t>(1u, cycles));
     }
+    // LOCAL PATCH: cycles that have passed but not reached the timers yet (see flushEeTimers).
+    if (nearest != std::numeric_limits<uint64_t>::max())
+        nearest = nearest > m_eeTimerPending ? nearest - m_eeTimerPending : 1u;
     return nearest;
 }
 
@@ -1413,6 +1439,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        // LOCAL PATCH: the cycles already passed count with the old settings; the next advance recomputes the batch.
+        m_eeTimerIrqPending |= flushEeTimers();
+        m_eeTimerFlushAt = 0u;
         EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
         {
@@ -2658,7 +2687,10 @@ void PS2Memory::vif1ThreadMain()
                 another = !m_vif1Jobs.empty() && !m_vif1Jobs.front().marker;
             }
             if (!another)
+            {
+                g_ps2Vu1DrainReason = 7;
                 m_vu1RunQueue->drain();
+            }
         }
         dmaTrace("vif1-thread done");
         bool idle = false;
@@ -3117,13 +3149,17 @@ void PS2Memory::queueCompletedDmacCause(uint32_t cause)
 {
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     m_completedDmacCauses.push_back(cause);
+    m_completedDmacPending.store(true, std::memory_order_release);
 }
 
 std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
 {
+    if (!m_completedDmacPending.load(std::memory_order_acquire))
+        return {};
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     std::vector<uint32_t> causes;
     causes.swap(m_completedDmacCauses);
+    m_completedDmacPending.store(false, std::memory_order_release);
     return causes;
 }
 
@@ -3520,6 +3556,8 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        if (m_eeTimerPending != 0u)
+            m_eeTimerIrqPending |= flushEeTimers(); // LOCAL PATCH: exact count for the reader
         const EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
         {

@@ -530,6 +530,7 @@ public:
     std::vector<PendingTransfer> m_pendingVif1Transfers;
     std::mutex m_completedDmacMutex;
     std::vector<uint32_t> m_completedDmacCauses;
+    std::atomic<bool> m_completedDmacPending{false}; // LOCAL PATCH: every Store32 asked, under the mutex
 
     // Asynchronous VIF1 (see syncVif1).
     struct Vif1Job
@@ -594,6 +595,13 @@ public:
     };
 
     std::array<EeTimer, 4> m_eeTimers{};
+    // LOCAL PATCH: advanceEeTimers() runs at every guest checkpoint (4% of .hack's game thread). The cycles add up here
+    // and the timers move only once enough have passed for one to interrupt (or a batch is full), or when the game
+    // reads or writes a timer register. Interrupts raised by such a flush are handed back at the next advance.
+    uint64_t m_eeTimerPending = 0;
+    uint64_t m_eeTimerFlushAt = 0;
+    uint32_t m_eeTimerIrqPending = 0;
+    uint32_t flushEeTimers() noexcept;
     bool tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr);
     bool tryProcessIpuInputDma(uint32_t channelBase, uint32_t chcr);
     void appendIpuDmaData(std::vector<uint8_t> &payload, uint32_t srcAddr, uint32_t qwCount);

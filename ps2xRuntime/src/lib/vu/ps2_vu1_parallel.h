@@ -103,6 +103,9 @@ struct VU1Interpreter::Parallel final : public Vu1RunQueue
         uint64_t checked = 0;
         uint64_t checkMismatches = 0;
         std::chrono::steady_clock::duration waited{};
+        // LOCAL PATCH: what the VIF1 thread waited for (kDrainReasons, see g_ps2Vu1DrainReason).
+        std::chrono::steady_clock::duration waitedBy[12]{};
+        uint64_t drainsBy[12] = {};
         std::chrono::steady_clock::time_point windowStart = std::chrono::steady_clock::now();
     };
 
@@ -162,6 +165,7 @@ struct VU1Interpreter::Parallel final : public Vu1RunQueue
     uint64_t committedRuns = 0; // runs in effect
     uint32_t predictedPc = kUnknownPc;
     bool inCommit = false;
+    int waitReason = 0; // LOCAL PATCH: why the VIF1 thread is waiting now (index into Stats::waitedBy)
     std::deque<Item> items;
     std::vector<LogEntry> log;
     std::vector<uint8_t> committedMemory; // VU1 data with the items before items.front() in effect

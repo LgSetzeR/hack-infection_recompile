@@ -269,14 +269,29 @@ void VU1Interpreter::Parallel::queuePath2Packet(const uint8_t *data, uint32_t si
     items.push_back(std::move(item));
 }
 
+// LOCAL PATCH: the caller of the next drain() says why it drains (PS2X_VU1_STATS reports the wait by reason).
+thread_local int g_ps2Vu1DrainReason = 0;
+
+namespace
+{
+    const char *const kDrainReasons[12] = {"other",        "slots full",   "backing off", "in place",
+                                           "masked unpack", "MSKPATH3",     "new code",    "end of job",
+                                           "end of packet", "reset/inline", "offset unpack", "filling unpack"};
+}
+
 void VU1Interpreter::Parallel::drain()
 {
+    const int reason = g_ps2Vu1DrainReason;
+    g_ps2Vu1DrainReason = 0;
     if (items.empty())
         return;
     if (dmaTraceActive())
         dmaTrace("vu1 drain, %zu items", items.size());
+    waitReason = (reason >= 0 && reason < 12) ? reason : 0;
+    ++stats.drainsBy[waitReason];
     while (!items.empty())
         commitFront(true);
+    waitReason = 0;
     if (dmaTraceActive())
         dmaTrace("vu1 drained");
 }
@@ -319,6 +334,7 @@ bool VU1Interpreter::Parallel::commitFront(bool wait)
                 }
                 const auto waited = std::chrono::steady_clock::now() - start;
                 stats.waited += waited;
+                stats.waitedBy[waitReason] += waited;
                 if (dmaTraceActive())
                     dmaTrace("vu1 vif1 thread waited %.1f us for #%llu",
                              std::chrono::duration<double, std::micro>(waited).count(),
@@ -866,6 +882,19 @@ void VU1Interpreter::Parallel::reportStats()
                  "no inputs %.0f, backing off %.0f\n",
                  stats.refusals[1] / window, stats.refusals[2] / window, stats.refusals[3] / window,
                  stats.refusals[4] / window, stats.refusals[5] / window, stats.refusals[6] / window);
+    {
+        char line[640];
+        int used = std::snprintf(line, sizeof(line), "[vu1-par] VIF1 thread waited for:");
+        for (int reason = 0; reason < 12 && used > 0 && used < static_cast<int>(sizeof(line)); ++reason)
+        {
+            const double ms = std::chrono::duration<double, std::milli>(stats.waitedBy[reason]).count() / window;
+            if (stats.drainsBy[reason] == 0u && ms < 0.05)
+                continue;
+            used += std::snprintf(line + used, sizeof(line) - used, " %s %.1f ms (%.0f/s);", kDrainReasons[reason], ms,
+                                  stats.drainsBy[reason] / window);
+        }
+        std::fprintf(stderr, "%s\n", line);
+    }
     for (EntryStats &entry : entries)
     {
         std::fprintf(stderr,
@@ -1020,8 +1049,10 @@ bool VU1Interpreter::runInParallel(bool mscal, uint8_t *vuCode, uint32_t codeSiz
     while (!p.items.empty() && p.commitFront(false))
     {
     }
+    p.waitReason = 1;
     while (p.dispatched - p.committedRuns >= p.slots.size())
         p.commitFront(true);
+    p.waitReason = 0;
 
     // MSCNT continues where the run ahead ended; for one not in effect yet, where it
     // ended last time (checked when this run takes effect).
@@ -1061,6 +1092,7 @@ bool VU1Interpreter::runInParallel(bool mscal, uint8_t *vuCode, uint32_t codeSiz
     }
     if (refusal != 0)
     {
+        g_ps2Vu1DrainReason = refusal == 6 ? 2 : 3;
         p.drain();
         ++p.stats.inline_;
         ++p.stats.refusals[refusal];
