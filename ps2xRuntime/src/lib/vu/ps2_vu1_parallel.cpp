@@ -254,6 +254,42 @@ void VU1Interpreter::Parallel::noteDataWrite(uint32_t qword, uint32_t count)
     }
 }
 
+void VU1Interpreter::Parallel::noteDataWriteLanes(uint32_t qword, uint8_t lanes)
+{
+    lanes &= 0xFu;
+    if (items.empty() || lanes == 0u)
+        return;
+    if (lanes == 0xFu)
+    {
+        noteDataWrite(qword, 1u);
+        return;
+    }
+    const uint32_t q = qword & (kQwords - 1u);
+    vifWriteRuns[q] = dispatched;
+    vifPartialRuns[q] = dispatched;
+    LogEntry entry;
+    entry.qword = q;
+    entry.lanes = lanes;
+    std::memcpy(entry.data, live + q * 16u, 16u);
+    log.push_back(entry);
+}
+
+void VU1Interpreter::Parallel::refreshLive(uint32_t q, size_t from)
+{
+    uint8_t value[16];
+    std::memcpy(value, committedMemory.data() + q * 16u, 16u);
+    for (size_t index = from; index < log.size(); ++index)
+    {
+        const LogEntry &entry = log[index];
+        if (entry.qword != q)
+            continue;
+        for (uint32_t component = 0; component < 4u; ++component)
+            if ((entry.lanes >> component) & 1u)
+                std::memcpy(value + component * 4u, entry.data + component * 4u, 4u);
+    }
+    std::memcpy(live + q * 16u, value, 16u);
+}
+
 void VU1Interpreter::Parallel::queuePath2Packet(const uint8_t *data, uint32_t size, bool directHl)
 {
     if (items.empty())
@@ -299,12 +335,22 @@ void VU1Interpreter::Parallel::drain()
 void VU1Interpreter::Parallel::applyLog(size_t from, size_t to)
 {
     for (size_t index = from; index < to; ++index)
-        std::memcpy(committedMemory.data() + log[index].qword * 16u, log[index].data, 16u);
+    {
+        const LogEntry &entry = log[index];
+        uint8_t *target = committedMemory.data() + entry.qword * 16u;
+        if (entry.lanes == 0xFu)
+            std::memcpy(target, entry.data, 16u);
+        else
+            for (uint32_t component = 0; component < 4u; ++component)
+                if ((entry.lanes >> component) & 1u)
+                    std::memcpy(target + component * 4u, entry.data + component * 4u, 4u);
+    }
 }
 
 bool VU1Interpreter::Parallel::commitFront(bool wait)
 {
     Item &item = items.front();
+    commitLogPosition = item.logPosition;
     if (item.run)
     {
         Slot &slot = slotFor(item.sequence);
@@ -708,6 +754,8 @@ void VU1Interpreter::Parallel::merge(Slot &slot)
             std::memcpy(committedMemory.data() + q * 16u, data, 16u);
             if (vifWriteRuns[q] <= slot.sequence)
                 std::memcpy(live + q * 16u, data, 16u);
+            else if (vifPartialRuns[q] > slot.sequence)
+                refreshLive(q, commitLogPosition); // the VIF wrote some lanes since: the others are the run's
         }
     }
     submitPath1(slot);
@@ -734,6 +782,8 @@ void VU1Interpreter::Parallel::rerun(Slot &slot, QwordSet &written)
         written[q / 64u] |= 1ull << (q % 64u);
         if (vifWriteRuns[q] <= slot.sequence)
             std::memcpy(live + q * 16u, data, 16u);
+        else if (vifPartialRuns[q] > slot.sequence)
+            refreshLive(q, commitLogPosition);
     }
 }
 

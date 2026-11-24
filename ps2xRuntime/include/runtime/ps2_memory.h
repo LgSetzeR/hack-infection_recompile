@@ -39,6 +39,9 @@ public:
     virtual void drain() = 0;
     // The VIF wrote `count` qwords of VU1 data memory starting at qword `qword` (wrapping).
     virtual void noteDataWrite(uint32_t qword, uint32_t count) = 0;
+    // LOCAL PATCH: the VIF wrote only some lanes of one qword (bit c = component c, x first); the others keep what
+    // is there once the runs before take effect (masked UNPACK).
+    virtual void noteDataWriteLanes(uint32_t qword, uint8_t lanes) = 0;
     // A PATH2 packet that goes to the GIF after the output of the runs started before it.
     virtual void queuePath2Packet(const uint8_t *data, uint32_t size, bool directHl) = 0;
 };

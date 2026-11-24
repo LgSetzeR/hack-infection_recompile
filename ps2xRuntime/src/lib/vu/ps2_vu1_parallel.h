@@ -70,6 +70,7 @@ struct VU1Interpreter::Parallel final : public Vu1RunQueue
     {
         uint32_t qword;
         uint8_t data[16];
+        uint8_t lanes = 0xFu; // LOCAL PATCH: the components written (bit c = component c)
     };
 
     struct EntryStats
@@ -116,6 +117,9 @@ struct VU1Interpreter::Parallel final : public Vu1RunQueue
     bool pending() const override { return !items.empty(); }
     void drain() override;
     void noteDataWrite(uint32_t qword, uint32_t count) override;
+    void noteDataWriteLanes(uint32_t qword, uint8_t lanes) override;
+    // LOCAL PATCH: puts into `live` the committed value of qword q with the VIF writes logged from `from` on.
+    void refreshLive(uint32_t q, size_t from);
     void queuePath2Packet(const uint8_t *data, uint32_t size, bool directHl) override;
 
     Slot &slotFor(uint64_t sequence) { return *slots[sequence % slots.size()]; }
@@ -171,6 +175,8 @@ struct VU1Interpreter::Parallel final : public Vu1RunQueue
     std::vector<uint8_t> committedMemory; // VU1 data with the items before items.front() in effect
     std::vector<uint8_t> scratch;
     std::array<uint64_t, kQwords> vifWriteRuns{}; // runs started when the VIF last wrote each qword
+    std::array<uint64_t, kQwords> vifPartialRuns{}; // LOCAL PATCH: the same, for writes of some lanes only
+    size_t commitLogPosition = 0; // LOCAL PATCH: the log position of the item being put into effect
     std::vector<QwordSet> writtenSets;            // per run, by sequence
     std::vector<EntryStats> entries;
     Stats stats;

@@ -1010,8 +1010,12 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             }
             if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
-                // This path keeps masked lanes of what is there: no runs may be pending.
-                if (runsQueued && m_vu1RunQueue->pending())
+                // This path keeps masked lanes of what is there. LOCAL PATCH: with runs pending, each qword's written
+                // lanes are logged and the kept ones take the runs' values when they take effect (.hack masks most of
+                // its UNPACKs: draining for each made the VIF1 thread wait ~370 ms a second); a format this path does
+                // not decode copies bytes, and still waits.
+                const bool laneLog = runsQueued && m_vu1RunQueue->pending() && (vl <= 2u || (vl == 3u && vn == 3u));
+                if (runsQueued && m_vu1RunQueue->pending() && !laneLog)
                 {
                     g_ps2Vu1DrainReason = maskEnable ? 4 : (vif1_regs.mode & 3u) != 0u ? 10 : 11;
                     m_vu1RunQueue->drain();
@@ -1195,6 +1199,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     }
 
                     const uint32_t mode = vif1_regs.mode & 3u;
+                    uint8_t writtenLanes = 0u;
                     const uint32_t colIdx = (cyclePos > 3u) ? 3u : cyclePos;
                     const uint32_t maskCycle = (cyclePos > 3u) ? 3u : cyclePos;
 
@@ -1212,6 +1217,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                             maskSpec = 1u;
 
                         uint32_t writeVal = lanes[field];
+                        writtenLanes |= static_cast<uint8_t>(1u << field);
                         if (maskSpec == 0u)
                         {
                             if (handledFormat)
@@ -1235,6 +1241,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                         }
                         else
                         {
+                            writtenLanes &= static_cast<uint8_t>(~(1u << field));
                             continue; // write-protect
                         }
 
@@ -1242,6 +1249,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     }
 
                     std::memcpy(m_vu1Data + destOff, lanes, sizeof(lanes));
+                    if (laneLog)
+                        m_vu1RunQueue->noteDataWriteLanes(destVec, writtenLanes);
                 }
             }
             pos += totalBytes;
