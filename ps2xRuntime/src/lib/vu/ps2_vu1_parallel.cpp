@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <set>
 
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -375,6 +377,8 @@ bool VU1Interpreter::Parallel::inputsMatch(const Slot &slot) const
         return false;
     if ((in.other & ps2x::vu1c::kInputStatus) != 0u && now.status != then.status)
         return false;
+    if ((in.other & ps2x::vu1c::kInputP) != 0u && floatBits(now.p) != floatBits(then.p))
+        return false;
     return ((now.clip ^ then.clip) & in.clip) == 0u;
 }
 
@@ -614,6 +618,13 @@ void VU1Interpreter::Parallel::merge(Slot &slot)
             s.i = x.i;
         if ((x.effects & ps2x::vu1c::kEffectMac) != 0u)
             s.mac = x.mac;
+        // LOCAL PATCH: P and the EFU's busy cycle (an ended run has landed all its EFU results, see Exec::end).
+        if ((x.effects & ps2x::vu1c::kEffectEfu) != 0u)
+        {
+            s.p = x.p;
+            if (x.efuResource > start)
+                v.m_efuResourceReady = x.efuResource - start + base;
+        }
         if ((slot.inputs->other & ps2x::vu1c::kInputStatus) != 0u)
         {
             s.status = x.status; // started from these very bits
@@ -621,7 +632,8 @@ void VU1Interpreter::Parallel::merge(Slot &slot)
         else
         {
             // The run started with a clear status: its sticky bits add to the ones before.
-            uint32_t status = (s.status | x.status) & 0xFC0u;
+            // LOCAL PATCH: an FSSET in the run replaced the sticky bits; x.status has them as they ended.
+            uint32_t status = ((x.effects & ps2x::vu1c::kEffectSticky) != 0u ? x.status : (s.status | x.status)) & 0xFC0u;
             status |= ((x.effects & ps2x::vu1c::kEffectStatus) != 0u ? x.status : s.status) & 0x00Fu;
             status |= ((x.effects & ps2x::vu1c::kEffectDivide) != 0u ? x.status : s.status) & 0x030u;
             s.status = status;
@@ -960,6 +972,7 @@ void VU1Interpreter::Parallel::prepare(Slot &slot, bool mscal, uint32_t entryPc,
     x.effects = 0u;
     x.clipWrites = 0u;
     x.trackMem = true; // speculative run: its read/write sets are checked before it is merged
+    x.restrictJumps = !slot.exact;
     x.clearMemSets();
     slot.gif.clear();
     slot.gifSizes.clear();
@@ -1071,4 +1084,16 @@ bool VU1Interpreter::runInParallel(bool mscal, uint8_t *vuCode, uint32_t codeSiz
         dmaTrace("vu1 start #%llu %s %04x", static_cast<unsigned long long>(sequence), program->name + 8, entryPc);
     p.publish();
     return true;
+}
+
+void ps2x::vu1c::noteJumpMiss(uint32_t pc, uint32_t target)
+{
+    static const bool s_log = std::getenv("PS2X_VU1_JR_LOG") != nullptr;
+    if (!s_log)
+        return;
+    static std::mutex s_mutex;
+    static std::set<uint32_t> s_seen;
+    std::lock_guard<std::mutex> lock(s_mutex);
+    if (s_seen.insert((pc << 16) | target).second)
+        std::fprintf(stderr, "[vu1-jr] %04x %04x\n", pc, target);
 }

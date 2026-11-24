@@ -539,6 +539,12 @@ def clip_bits_read(p):
     return 0
 
 
+# LOCAL PATCH: --jr-targets=<file> ("<JR/JALR pc> <target>" hex per line, as PS2X_VU1_JR_LOG prints): the targets the
+# computed jumps are known to take. Entry analysis then follows only those, and the translated code makes a run started
+# ahead of the ones before it (Exec::restrictJumps) hand off at any other target, so it runs again in order.
+JR_TARGETS = {}
+
+
 def entry_inputs(labels, all_pairs, entry, limit=300000):
     """The state left by earlier runs that a run from `entry` reads, as a set of keys
     ('vf', reg, lane), ('vi', reg), ('acc', lane), ('q',), ('i',), ('mac',), ('status',)
@@ -560,7 +566,8 @@ def entry_inputs(labels, all_pairs, entry, limit=300000):
     # inputs), so computed jumps to every address stay tractable. Keyed by everything except `written`.
     best = {}
     all_targets = tuple(sorted(labels))
-    work = [((entry, None, None, 'in', 'in', (0, ())), frozenset())]
+    # LOCAL PATCH: the key also carries P ('in', EFU pairs left, or 'own'), like Q.
+    work = [((entry, None, None, 'in', 'in', (0, ()), 'in'), frozenset())]
     while work:
         key, written = work.pop()
         previous = best.get(key)
@@ -572,7 +579,7 @@ def entry_inputs(labels, all_pairs, entry, limit=300000):
         elif len(best) >= limit:
             return None
         best[key] = written
-        pc, slot_targets, vb, q, mac, clip = key
+        pc, slot_targets, vb, q, mac, clip, pp = key
         p = all_pairs.get(pc)
         if p is None:
             continue   # LOCAL PATCH: outside the translated code the run hands off; a worker run ends there
@@ -582,6 +589,8 @@ def entry_inputs(labels, all_pairs, entry, limit=300000):
             q = 'own' if q <= 1 else q - 1
         if isinstance(mac, int):
             mac = 'own' if mac <= 1 else mac - 1
+        if isinstance(pp, int):
+            pp = 'own' if pp <= 1 else pp - 1
         shifts, pending = clip
         still = []
         for left, count in pending:
@@ -612,6 +621,10 @@ def entry_inputs(labels, all_pairs, entry, limit=300000):
             inputs.add(('mac',))
         if not p.i_bit and p.op_hi in (0x14, 0x16, 0x17):
             inputs.add(('status',))
+        # LOCAL PATCH: MFP reads P: the earlier runs' value unless this run's own EFU result has landed.
+        special = lower_special(p.lower) if (not p.i_bit and (p.lower >> 25) & 0x7F == 0x40) else None
+        if special == 0x64 and pp != 'own':
+            inputs.add(('p',))
         # Each CLIP shifted the flags left by six: what is left of the earlier flags sits
         # above the run's own bits, and stands for their low bits.
         if shifts < 4:
@@ -639,6 +652,10 @@ def entry_inputs(labels, all_pairs, entry, limit=300000):
             q = 'own'
         if flag_fmac(p.upper) and mac == 'in':
             mac = MAC_LATENCY
+        if special in EFU_LATENCY:
+            pp = EFU_LATENCY[special]
+        elif special == 0x7B and isinstance(pp, int):   # WAITP
+            pp = 'own'
         if p.up.writes_clip:
             pending = pending + ((CLIP_LATENCY, 1),)
         if not p.i_bit and p.op_hi == 0x11:   # FCSET
@@ -649,20 +666,21 @@ def entry_inputs(labels, all_pairs, entry, limit=300000):
         if slot_targets is not None:
             for target in slot_targets:
                 if target is not None:
-                    work.append(((target, None, next_vb, q, mac, clip), written))
+                    work.append(((target, None, next_vb, q, mac, clip, pp), written))
             continue
         nxt = (pc + 8) & 0x3FFF
         if p.e_bit:
-            work.append(((nxt, (None,), next_vb, q, mac, clip), written))
+            work.append(((nxt, (None,), next_vb, q, mac, clip, pp), written))
         elif p.is_branch:
             if p.op_hi in (0x24, 0x25):
-                targets = all_targets   # LOCAL PATCH: computed jump: any translated address (was: the BAL/JALR returns)
+                # LOCAL PATCH: computed jump: any translated address (was: the BAL/JALR returns), or the known targets
+                targets = tuple(sorted(t for t in JR_TARGETS.get(pc, ()) if t in labels)) if JR_TARGETS else all_targets
             else:
                 targets = (p.branch_target(),) if p.op_hi in (0x20, 0x21) else \
                     (p.branch_target(), (pc + 16) & 0x3FFF)
-            work.append(((nxt, targets, next_vb, q, mac, clip), written))
+            work.append(((nxt, targets, next_vb, q, mac, clip, pp), written))
         else:
-            work.append(((nxt, None, next_vb, q, mac, clip), written))
+            work.append(((nxt, None, next_vb, q, mac, clip, pp), written))
     if clip_inputs:
         inputs.add(('clip', clip_inputs))
     return inputs
@@ -672,16 +690,13 @@ def run_entries(labels, all_pairs):
     """{entry: inputs} for the MSCAL/MSCNT entry points (PC 0 and the pairs after E-bit
     delay slots) that a run may start from ahead of time (entry_inputs). None for a program
     with FSSET, whose sticky status bits a later merge could not rebuild."""
-    if any(not q.i_bit and q.op_hi == 0x15 for q in all_pairs.values()):
-        return None
-    # LOCAL PATCH: with computed jumps (JR/JALR) the sound input set is huge (almost every register), so runs ahead of
-    # the one before them would always fail their check and be run again: no entries, no speculative starts.
-    if any(not q.i_bit and q.op_hi in (0x24, 0x25) for q in labels.values()):
+    # LOCAL PATCH: FSSET is fine: the merge takes the sticky bits of a run that replaced them (kEffectSticky).
+    # With computed jumps (JR/JALR) the sound input set is huge (almost every register), so runs ahead of the one
+    # before them would always fail their check and be run again: no entries, no speculative starts, unless every
+    # computed jump's targets are known (JR_TARGETS).
+    if not JR_TARGETS and any(not q.i_bit and q.op_hi in (0x24, 0x25) for q in labels.values()):
         return {}
-    # P (MFP, the EFU ops, WAITP) is state a run could read from earlier runs; entry_inputs does not track it.
-    if any(not q.i_bit and (q.lower >> 25) & 0x7F == 0x40 and
-           (lower_special(q.lower) in EFU_LATENCY or lower_special(q.lower) in (0x64, 0x7B)) for q in labels.values()):
-        return {}
+    # LOCAL PATCH: P (MFP, the EFU ops, WAITP) is tracked by entry_inputs ('p'); the runtime checks and merges it.
     roots = {0} | {(pc + 16) & 0x3FFF for pc, q in labels.items() if q.e_bit}
     result = {}
     for entry in sorted(pc for pc in roots if pc in labels):
@@ -761,6 +776,14 @@ class RegCache:
 
 
 class Emitter:
+    def restrict_jump(self, emit, pc):
+        # LOCAL PATCH: see JR_TARGETS.
+        if not JR_TARGETS:
+            return
+        known = sorted(JR_TARGETS.get(pc, ()))
+        test = ' && '.join(['true'] + [f'jumpTarget != 0x{t:04x}u' for t in known])
+        emit(f'        if (x.restrictJumps && {test}) {{ noteJumpMiss(0x{pc:04x}u, jumpTarget); {self.writeback} x.handoff(jumpTarget); return; }}')
+
     def __init__(self, name, pairs, all_pairs):
         self.name = name
         self.pairs = pairs
@@ -1009,6 +1032,7 @@ class Emitter:
                     out.append(f'        if (taken) goto {self.label(target)};')
                     out.append(f'        goto {self.label((pc + 16) & 0x3FFF)};')
                 else:
+                    self.restrict_jump(out.append, pc)
                     out.append('        switch (jumpTarget)')
                     out.append('        {')
                     for other in self.pairs:
@@ -1678,6 +1702,7 @@ class Emitter:
                     L(f'        if (taken) goto {self.label(target)};')
                     L(f'        goto {self.label((pc + 16) & 0x3FFF)};')
                 else:
+                    self.restrict_jump(L, pc)
                     L('        switch (jumpTarget)')
                     L('        {')
                     for other in self.pairs:
@@ -1819,7 +1844,7 @@ class Emitter:
                     elif key[0] == 'clip':
                         clip |= key[1]
                     else:
-                        other |= {'q': 1, 'i': 2, 'mac': 4, 'status': 8}[key[0]]
+                        other |= {'q': 1, 'i': 2, 'mac': 4, 'status': 8, 'p': 16}[key[0]]
                 lanes = ', '.join(str(v) for v in vf)
                 L(f'    {{0x{pc:04x}u, 0x{vi:04x}u, {acc}u, {other}u, 0x{clip:06x}u, {{{lanes}}}}}, // {describe_inputs(inputs)}')
             L('};')
@@ -1912,6 +1937,13 @@ def main():
     args = sys.argv[1:]
     prune = '--prune' in args
     args = [arg for arg in args if arg != '--prune']
+    for arg in [a for a in args if a.startswith('--jr-targets=')]:
+        with open(arg.split('=', 1)[1]) as file:
+            for line in file:
+                fields = line.replace('[vu1-jr]', '').split()
+                if len(fields) >= 2:
+                    JR_TARGETS.setdefault(int(fields[0], 16), set()).add(int(fields[1], 16))
+    args = [a for a in args if not a.startswith('--jr-targets=')]
     if len(args) < 2:
         raise SystemExit(__doc__)
     out_dir = args[0]

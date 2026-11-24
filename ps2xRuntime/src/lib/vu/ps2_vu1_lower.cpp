@@ -8,6 +8,10 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <set>
 
 namespace
 {
@@ -20,6 +24,20 @@ namespace
 // ============================================================================
 // Lower instructions
 // ============================================================================
+// LOCAL DEBUG: PS2X_VU1_JR_LOG prints each (JR/JALR address, target) pair once: the computed jumps a translated
+// program may assume (vu1rec.py --jr-targets).
+static void noteComputedJump(uint32_t pc, uint32_t target)
+{
+    static const bool s_log = std::getenv("PS2X_VU1_JR_LOG") != nullptr;
+    if (!s_log)
+        return;
+    static std::mutex s_mutex;
+    static std::set<uint32_t> s_seen;
+    std::lock_guard<std::mutex> lock(s_mutex);
+    if (s_seen.insert((pc << 16) | target).second)
+        std::fprintf(stderr, "[vu1-jr] %04x %04x\n", pc, target);
+}
+
 void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory, uint32_t upperInstr)
 {
     (void)upperInstr;
@@ -236,6 +254,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
     {
         uint8_t is = VIS(instr);
         uint32_t target = ((uint32_t)(uint16_t)readBranchVi(is) * 8u) & pcMask;
+        noteComputedJump(m_state.pc, target);
         m_state.branchPending = true;
         m_state.branchTarget = target;
         m_state.branchDelay = 1;
@@ -246,6 +265,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         uint8_t it = VIT(instr);
         uint8_t is = VIS(instr);
         uint32_t target = ((uint32_t)(uint16_t)readBranchVi(is) * 8u) & pcMask;
+        noteComputedJump(m_state.pc, target);
         if (it != 0)
             m_state.vi[it] = (int32_t)((m_state.pc + 16) / 8);
         m_state.branchPending = true;

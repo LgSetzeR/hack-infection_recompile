@@ -1,6 +1,8 @@
 #include "runtime/ps2_sysstats.h"
 
 #include <algorithm>
+#include <array>
+#include <map>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -391,6 +393,11 @@ namespace
     }
 }
 
+namespace
+{
+    int unwindSuspended(CONTEXT ctx, DWORD64 *pcs, int maxPcs); // below
+}
+
 namespace ps2x::sysstats
 {
     void startProfilerForCurrentThread(const char *label)
@@ -414,6 +421,9 @@ namespace ps2x::sysstats
                 if (!target)
                     return;
                 std::unordered_map<uint64_t, uint32_t> hist;
+                // LOCAL DEBUG: samples outside the exe (waits, driver, CRT) by the exe functions that called them.
+                std::map<std::array<DWORD64, 3>, uint32_t> outside;
+                const DWORD64 exeBase = reinterpret_cast<DWORD64>(GetModuleHandleA(nullptr));
                 uint32_t samples = 0;
                 auto lastPrint = std::chrono::steady_clock::now();
                 for (;;)
@@ -422,13 +432,26 @@ namespace ps2x::sysstats
                     if (SuspendThread(target) == static_cast<DWORD>(-1))
                         break;
                     CONTEXT ctx{};
-                    ctx.ContextFlags = CONTEXT_CONTROL;
+                    ctx.ContextFlags = CONTEXT_FULL;
                     const bool ok = GetThreadContext(target, &ctx) != 0;
+                    std::array<DWORD64, 3> callers{};
+                    const bool inExe = ok && ctx.Rip >= exeBase && ctx.Rip - exeBase < 0x40000000ull;
+                    if (ok && !inExe)
+                    {
+                        DWORD64 pcs[24];
+                        const int n = unwindSuspended(ctx, pcs, 24);
+                        int k = 0;
+                        for (int i = 1; i < n && k < 3; ++i)
+                            if (pcs[i] >= exeBase && pcs[i] - exeBase < 0x40000000ull)
+                                callers[k++] = pcs[i];
+                    }
                     ResumeThread(target);
                     if (ok)
                     {
                         ++hist[ctx.Rip];
                         ++samples;
+                        if (!inExe)
+                            ++outside[callers];
                     }
                     const auto now = std::chrono::steady_clock::now();
                     if (now - lastPrint < std::chrono::seconds(10))
@@ -460,6 +483,31 @@ namespace ps2x::sysstats
                     for (size_t i = 0; i < ranked.size() && i < 22u; ++i)
                         std::fprintf(stderr, "[prof %s]  %5.1f%%  %s\n", name.c_str(), 100.0 * ranked[i].first / samples,
                                      ranked[i].second.substr(0, 110).c_str());
+                    {
+                        // Who called into the waits and the libraries (by function, three exe frames deep).
+                        std::map<std::string, uint32_t> chains;
+                        for (const auto &[callers, count] : outside)
+                        {
+                            std::string chain;
+                            for (DWORD64 pc : callers)
+                            {
+                                if (!pc)
+                                    break;
+                                if (!chain.empty())
+                                    chain += " < ";
+                                chain += sampleFunctionName(pc).substr(0, 60);
+                            }
+                            chains[chain.empty() ? std::string("(no exe frame)") : chain] += count;
+                        }
+                        std::vector<std::pair<uint32_t, std::string>> rankedChains;
+                        for (const auto &[chain, count] : chains)
+                            rankedChains.push_back({count, chain});
+                        std::sort(rankedChains.rbegin(), rankedChains.rend());
+                        for (size_t i = 0; i < rankedChains.size() && i < 10u; ++i)
+                            std::fprintf(stderr, "[prof %s]  outside the exe %5.1f%% from %s\n", name.c_str(),
+                                         100.0 * rankedChains[i].first / samples, rankedChains[i].second.c_str());
+                        outside.clear();
+                    }
                     if (std::getenv("PS2X_PROFILE_LINES"))
                     {
                         // The hottest source lines (each line of a translated VU1 program is one instruction pair).
@@ -678,7 +726,7 @@ namespace ps2x::sysstats
 {
     void initHostTiming()
     {
-        if (std::getenv("PS2X_HITCH_AT"))
+        if (std::getenv("PS2X_HITCH_AT") || std::getenv("PS2X_HITCH_LOG"))
             std::call_once(s_hitchOnce, []() { std::thread(hitchLoop).detach(); });
         static bool s_done = false;
         if (s_done || std::getenv("PS2X_NO_TIMER_FIX"))

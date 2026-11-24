@@ -14,6 +14,7 @@ set PS2X_PROFILE=1
 set PS2X_PROFILE_LINES=25
 set PS2X_HITCH_LOG=1
 set PS2X_STATS_LOG=1
+set PS2X_VU1_JR_LOG=1
 set PS2X_AUDIO_DUMP=%~dp0captures\audio_host.raw
 set PS2X_SPU2_DUMP=%~dp0captures\spu_som.raw
 set PS2X_RENDERER=vulkan

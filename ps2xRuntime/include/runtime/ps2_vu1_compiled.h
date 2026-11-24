@@ -304,6 +304,7 @@ namespace ps2x::vu1c
         kEffectSticky = 1u << 3,  // sticky status bits replaced (FSSET)
         kEffectClipSet = 1u << 4, // clip flags replaced (FCSET)
         kEffectI = 1u << 5,       // I written (an I-bit pair)
+        kEffectEfu = 1u << 6,     // LOCAL PATCH: an EFU op issued (P and the unit's busy cycle written)
     };
 
     // LOCAL DEBUG: how often translated code handed over at each pair address (printed with PS2X_VU1_STATS).
@@ -398,6 +399,9 @@ namespace ps2x::vu1c
         // before it). Runs on the VIF1 thread (96% of them in Shinobi) skip the bookkeeping on every load and store and
         // the 1.3 KB clear per run (VU1Interpreter::exportCompiledState sets trackMem = false).
         bool trackMem = true;
+        // LOCAL PATCH: a run ahead of the ones before it (not started from the exact state): a JR/JALR to an address
+        // its program was not translated to expect (vu1rec.py --jr-targets) hands off, which makes it run again in order.
+        bool restrictJumps = false;
 
         // ------------------------------------------------------------ read and write sets
 
@@ -1072,6 +1076,7 @@ namespace ps2x::vu1c
         void queueP(uint64_t t, float value, uint32_t latency)
         {
             commitP(t);
+            effects |= kEffectEfu;
             uint32_t ignored = 0u;
             for (int entry = 0; entry < 2; ++entry)
             {
@@ -1373,12 +1378,17 @@ namespace ps2x::vu1c
 
     using ProgramFn = void (*)(Exec &x, uint32_t entryPc);
 
+    // LOCAL PATCH: a run ahead met a JR/JALR target its program was not translated to expect (vu1rec.py
+    // --jr-targets); PS2X_VU1_JR_LOG prints each pair once, for the next translation.
+    void noteJumpMiss(uint32_t pc, uint32_t target);
+
     enum : uint8_t
     {
         kInputQ = 1u,
         kInputI = 2u,
         kInputMac = 4u,
         kInputStatus = 8u,
+        kInputP = 16u, // LOCAL PATCH: P (MFP before the run's own EFU result landed)
     };
 
     // The state left by earlier runs that a run from an MSCAL/MSCNT entry point may read
