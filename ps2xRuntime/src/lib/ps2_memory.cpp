@@ -611,7 +611,13 @@ uint32_t PS2Memory::flushEeTimers() noexcept
             interruptMask |= 1u << index;
         }
     }
-    m_eeTimerFlushAt = std::min<uint64_t>(cyclesUntilNextEeTimerInterrupt(), kMaxTimerBatch);
+    // PS2X_EE_TIMER_BATCH=0: the timers move at every advance again (to rule the batching out).
+    static const bool s_batch = []()
+    {
+        const char *value = std::getenv("PS2X_EE_TIMER_BATCH");
+        return !(value && value[0] == '0');
+    }();
+    m_eeTimerFlushAt = s_batch ? std::min<uint64_t>(cyclesUntilNextEeTimerInterrupt(), kMaxTimerBatch) : 0u;
     return interruptMask;
 }
 
