@@ -125,6 +125,8 @@ void VU1Interpreter::Parallel::runSlot(Slot &slot)
     const bool traced = dmaTraceActive();
     if (traced)
         dmaTrace("vu1 run #%llu%s begins", static_cast<unsigned long long>(slot.sequence), slot.exact ? " (again)" : "");
+    if (slot.chainFrom && !slot.exact)
+        adoptPredecessor(slot);
     const unsigned int savedCsr = _mm_getcsr();
     _mm_setcsr(slot.csr);
     slot.program->run(slot.exec, slot.entryPc);
@@ -132,7 +134,70 @@ void VU1Interpreter::Parallel::runSlot(Slot &slot)
     if (traced)
         dmaTrace("vu1 run #%llu ends, %llu cycles", static_cast<unsigned long long>(slot.sequence),
                  static_cast<unsigned long long>(slot.exec.cycle - slot.startCycle));
+    slot.finishedPlusOne.store(slot.sequence + 1u, std::memory_order_release);
     slot.done.store(true, std::memory_order_release);
+}
+
+// LOCAL PATCH: see Slot::chainFrom. Waits (briefly) for the run before to end, then starts from its registers.
+void VU1Interpreter::Parallel::adoptPredecessor(Slot &slot)
+{
+    Slot &pred = *slot.chainFrom;
+    const uint64_t want = slot.chainSequence + 1u;
+    bool ready = false;
+    for (uint32_t spin = 0; spin < (1u << 20); ++spin)
+    {
+        const uint64_t finished = pred.finishedPlusOne.load(std::memory_order_acquire);
+        if (finished == want && pred.done.load(std::memory_order_acquire))
+        {
+            ready = true;
+            break;
+        }
+        if (finished > want || stop.load(std::memory_order_relaxed))
+            break; // its slot went on to a later run: keep the state this run was started with
+        cpuPause();
+    }
+    const ps2x::vu1c::Exec &from = pred.exec;
+    if (!ready || from.exit != ps2x::vu1c::Exit::Ended)
+    {
+        chainMissed.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    ps2x::vu1c::Exec &x = slot.exec;
+    VU1State &in = slot.input;
+    std::memcpy(x.vf, from.vf, sizeof(x.vf));
+    if (slot.mscal)
+    {
+        x.vf[0][0] = 0.0f;
+        x.vf[0][1] = 0.0f;
+        x.vf[0][2] = 0.0f;
+        x.vf[0][3] = 1.0f;
+    }
+    std::memcpy(x.vi, from.vi, sizeof(x.vi));
+    std::memcpy(x.acc, from.acc, sizeof(x.acc));
+    x.q = from.q;
+    x.i = from.i;
+    x.p = from.p;
+    x.mac = from.mac;
+    x.clip = from.clip;
+    x.workingClip = from.clip;
+    if ((slot.inputs->other & ps2x::vu1c::kInputStatus) != 0u)
+        x.status = from.status;
+    std::memcpy(in.vf, x.vf, sizeof(in.vf));
+    std::memcpy(in.vi, x.vi, sizeof(in.vi));
+    std::memcpy(in.acc, x.acc, sizeof(in.acc));
+    in.q = x.q;
+    in.i = x.i;
+    in.p = x.p;
+    in.mac = x.mac;
+    in.clip = x.clip;
+    in.status = x.status;
+    // A redo of the run before may have been writing what was just copied: check it is still the run that ended.
+    if (pred.finishedPlusOne.load(std::memory_order_acquire) != want || !pred.done.load(std::memory_order_acquire))
+    {
+        chainMissed.fetch_add(1u, std::memory_order_relaxed);
+        return; // inputsMatch() finds anything torn when this run takes effect
+    }
+    chainAdopted.fetch_add(1u, std::memory_order_relaxed);
 }
 
 bool VU1Interpreter::Parallel::takeAndRun()
@@ -980,6 +1045,9 @@ void VU1Interpreter::Parallel::reportStats()
                                   stats.drainsBy[reason] / window);
         }
         std::fprintf(stderr, "%s\n", line);
+        std::fprintf(stderr, "[vu1-par] chained starts per s: from the run before %.0f, without it %.0f\n",
+                     chainAdopted.exchange(0u, std::memory_order_relaxed) / window,
+                     chainMissed.exchange(0u, std::memory_order_relaxed) / window);
     }
     for (EntryStats &entry : entries)
     {
@@ -1203,6 +1271,18 @@ bool VU1Interpreter::runInParallel(bool mscal, uint8_t *vuCode, uint32_t codeSiz
     slot.sequence = sequence;
     slot.firstAhead = p.committedRuns;
     p.prepare(slot, mscal, entryPc, top, itop, maxCycles, vuData, false);
+    // LOCAL PATCH: start from the registers of the run before if it is still in flight (PS2X_VU1_CHAIN=0: never).
+    static const bool s_chain = []()
+    {
+        const char *value = std::getenv("PS2X_VU1_CHAIN");
+        return !(value && value[0] == '0');
+    }();
+    slot.chainFrom = nullptr;
+    if (s_chain && sequence > p.committedRuns)
+    {
+        slot.chainFrom = &p.slotFor(sequence - 1u);
+        slot.chainSequence = sequence - 1u;
+    }
 
     if (p.items.empty())
     {

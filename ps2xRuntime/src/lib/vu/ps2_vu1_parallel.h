@@ -53,6 +53,13 @@ struct VU1Interpreter::Parallel final : public Vu1RunQueue
         std::vector<uint32_t> gifSizes;
         uint32_t errors = 0;
         std::atomic<bool> done{false};
+        // LOCAL PATCH: chained start. A run started while the run before it is still in flight takes that run's final
+        // registers as its own when it begins (most of .hack's runs read what the one before left in VI/VF), instead of
+        // the state in effect when it was started, which the run before was about to change. inputsMatch() still
+        // checks every input when it takes effect.
+        Slot *chainFrom = nullptr;
+        uint64_t chainSequence = 0;
+        std::atomic<uint64_t> finishedPlusOne{0}; // sequence + 1 of the last run of this slot that ended
     };
 
     // Something that takes effect in program order: a run, or a PATH2 packet the VIF sent
@@ -146,7 +153,7 @@ struct VU1Interpreter::Parallel final : public Vu1RunQueue
     void applyLog(size_t from, size_t to);
     void publish();
     bool takeAndRun();
-    static void runSlot(Slot &slot);
+    void runSlot(Slot &slot); // LOCAL PATCH: no longer static (chained starts)
     void workerMain();
     void reportStats();
 
@@ -169,6 +176,8 @@ struct VU1Interpreter::Parallel final : public Vu1RunQueue
     uint64_t committedRuns = 0; // runs in effect
     uint32_t predictedPc = kUnknownPc;
     bool inCommit = false;
+    std::atomic<uint64_t> chainAdopted{0}, chainMissed{0}; // LOCAL PATCH: chained starts (see Slot::chainFrom)
+    void adoptPredecessor(Slot &slot);
     int waitReason = 0; // LOCAL PATCH: why the VIF1 thread is waiting now (index into Stats::waitedBy)
     std::deque<Item> items;
     std::vector<LogEntry> log;
