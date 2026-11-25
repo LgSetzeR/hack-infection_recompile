@@ -1,0 +1,12 @@
+.hack//INFECTION - port nativo
+
+1_COMPILAR.bat   compila (feche o jogo antes). Resultado em build.log.
+2_JOGAR.bat      joga com todas as melhorias graficas. Log em logs\jogo.log.
+
+testes\T1_PERFIL_DESEMPENHO.bat     mede o desempenho (logs\perfil.log)
+testes\T2_TESTE_60FPS.bat           teste de capacidade a 60fps, jogo 2x rapido (logs\60fps.log)
+testes\T3_CHECAGEM_VU1.bat          confere a VU1 em paralelo contra a execucao em serie (logs\checagem.log)
+testes\T4_60FPS_SEM_OTIMIZACOES.bat igual ao T2 sem as otimizacoes recentes (logs\60fps_sem_otim.log)
+
+Pastas: logs (logs dos testes), captures (medicoes .csv e capturas), saves (memory cards),
+arquivo (coisas antigas, pode apagar), build-gpu (executavel), src (codigo), iso (jogo).

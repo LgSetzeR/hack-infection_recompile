@@ -426,6 +426,13 @@ void EeScheduler::run()
             }
             else
             {
+                // LOCAL DEBUG: which thread (a 60 fps benchmark went black when one started at a heap address).
+                std::fprintf(stderr,
+                             "[ee] thread %d has no code at pc=0x%x (entry=0x%x arg=0x%x stack=0x%x size=0x%x gp=0x%x prio=%d, "
+                             "%s)\n",
+                             running->id, context.pc, running->entry, running->arg, running->stack, running->stackSize,
+                             running->gp, running->currentPriority,
+                             context.pc == running->entry ? "its entry point" : "it was running");
                 m_runtime.reportMissingFunction(m_rdram,
                                                 &context,
                                                 context.pc,

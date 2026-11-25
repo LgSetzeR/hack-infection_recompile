@@ -3533,6 +3533,7 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
     {
         ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
         std::memcpy(m_memory.getScratchpad() + (vaddr - PS2_SCRATCHPAD_BASE), &value, sizeof(value));
+        drainCompletedDmacHandlers(rdram); // as the slow path: DMAC handlers run right after any 32-bit store
         return;
     }
     ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
