@@ -1204,10 +1204,17 @@ namespace ps2x::vu1c
             const uint32_t source = (xgSource + xgCopied) % memSize;
             for (uint32_t index = 0; index < count; ++index)
                 noteMemRead((source + index * 16u) % memSize);
-            const uint32_t first = std::min(bytes, memSize - source);
-            std::memcpy(xgPacket + xgCopied, mem + source, first);
-            if (first < bytes)
-                std::memcpy(xgPacket + xgCopied + first, mem, bytes - first);
+            // LOCAL PATCH: a packet longer than micro memory wraps more than once (a run started on stale data can
+            // read a garbage tag: the second copy used to read past the end of memory).
+            uint32_t done = 0u;
+            uint32_t from = source;
+            while (done < bytes)
+            {
+                const uint32_t chunk = std::min(bytes - done, memSize - from);
+                std::memcpy(xgPacket + xgCopied + done, mem + from, chunk);
+                done += chunk;
+                from = 0u;
+            }
             xgCopied += bytes;
         }
 

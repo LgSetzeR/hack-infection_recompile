@@ -1014,7 +1014,14 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 // lanes are logged and the kept ones take the runs' values when they take effect (.hack masks most of
                 // its UNPACKs: draining for each made the VIF1 thread wait ~370 ms a second); a format this path does
                 // not decode copies bytes, and still waits.
-                const bool laneLog = runsQueued && m_vu1RunQueue->pending() && (vl <= 2u || (vl == 3u && vn == 3u));
+                // Off by default until PS2X_VU1_PARALLEL_CHECK passes with it in Mac Anu: PS2X_VU1_LANE_LOG=1.
+                static const bool s_laneLogOn = []()
+                {
+                    const char *value = std::getenv("PS2X_VU1_LANE_LOG");
+                    return value && value[0] == '1';
+                }();
+                const bool laneLog = s_laneLogOn && runsQueued && m_vu1RunQueue->pending() &&
+                                     (vl <= 2u || (vl == 3u && vn == 3u));
                 if (runsQueued && m_vu1RunQueue->pending() && !laneLog)
                 {
                     g_ps2Vu1DrainReason = maskEnable ? 4 : (vif1_regs.mode & 3u) != 0u ? 10 : 11;

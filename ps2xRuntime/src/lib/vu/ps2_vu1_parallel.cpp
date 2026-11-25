@@ -885,6 +885,42 @@ void VU1Interpreter::Parallel::check(Slot &slot)
         while (serialMemory[offset] == committedMemory[offset])
             ++offset;
         std::snprintf(what, sizeof(what), "vu memory at 0x%04x", offset);
+        // LOCAL DEBUG: what the run knew about that qword (the first 40 mismatches).
+        if (stats.checkMismatches < 40u)
+        {
+            const uint32_t q = offset / 16u;
+            bool ahead = false;
+            for (uint64_t run = slot.firstAhead; run < slot.sequence; ++run)
+                ahead = ahead || ((writtenSets[run % writtenSets.size()][q / 64u] >> (q % 64u)) & 1u) != 0u;
+            const ps2x::vu1c::Exec &x = slot.exec;
+            auto words = [](const uint8_t *p, char *out, size_t size)
+            {
+                uint32_t w[4];
+                std::memcpy(w, p, 16u);
+                std::snprintf(out, size, "%08x %08x %08x %08x", w[0], w[1], w[2], w[3]);
+            };
+            char before[48], ser[48], mer[48], run[48];
+            words(savedCommitted.data() + q * 16u, before, sizeof(before));
+            words(serialMemory.data() + q * 16u, ser, sizeof(ser));
+            words(committedMemory.data() + q * 16u, mer, sizeof(mer));
+            words(slot.memory.data() + q * 16u, run, sizeof(run));
+            size_t vifEntries = 0, vifPartial = 0;
+            for (const LogEntry &entry : log)
+                if (entry.qword == q)
+                {
+                    ++vifEntries;
+                    vifPartial += entry.lanes != 0xFu;
+                }
+            std::fprintf(stderr,
+                         "[vu1-par] CHECK qword %03x: read %d written %d lanes %x ahead %d exact %d | vif writes since "
+                         "run %lld partial %lld (seq %llu) | log %zu (%zu partial)\n"
+                         "[vu1-par]   before %s\n[vu1-par]   serial %s\n[vu1-par]   merged %s\n[vu1-par]   run    %s\n",
+                         q, static_cast<int>((x.memRead[q / 64u] >> (q % 64u)) & 1u),
+                         static_cast<int>((x.memWritten[q / 64u] >> (q % 64u)) & 1u), x.memLanes[q], ahead ? 1 : 0,
+                         slot.exact ? 1 : 0, static_cast<long long>(vifWriteRuns[q]) - static_cast<long long>(slot.sequence),
+                         static_cast<long long>(vifPartialRuns[q]) - static_cast<long long>(slot.sequence),
+                         static_cast<unsigned long long>(slot.sequence), vifEntries, vifPartial, before, ser, mer, run);
+        }
     }
     if (!what[0] && serialPackets != slot.gif)
         std::snprintf(what, sizeof(what), "gif packets serial=%zu bytes merged=%zu bytes", serialPackets.size(),
