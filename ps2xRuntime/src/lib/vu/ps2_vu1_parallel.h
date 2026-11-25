@@ -60,6 +60,12 @@ struct VU1Interpreter::Parallel final : public Vu1RunQueue
         Slot *chainFrom = nullptr;
         uint64_t chainSequence = 0;
         std::atomic<uint64_t> finishedPlusOne{0}; // sequence + 1 of the last run of this slot that ended
+        // The qwords the VIF wrote after the run before was started (they keep the VIF's value), and the qwords the
+        // run before wrote that this run took from it. readsAhead() leaves the latter out when the run before took
+        // effect as it first ran.
+        std::array<uint64_t, 1024u / 64u> vifSincePred{};
+        std::array<uint64_t, 1024u / 64u> adopted{};
+        bool adoptedValid = false;
     };
 
     // Something that takes effect in program order: a run, or a PATH2 packet the VIF sent
@@ -187,6 +193,8 @@ struct VU1Interpreter::Parallel final : public Vu1RunQueue
     std::array<uint64_t, kQwords> vifPartialRuns{}; // LOCAL PATCH: the same, for writes of some lanes only
     size_t commitLogPosition = 0; // LOCAL PATCH: the log position of the item being put into effect
     std::vector<QwordSet> writtenSets;            // per run, by sequence
+    std::vector<uint64_t> cleanPlusOne;           // LOCAL PATCH: per run, by sequence: sequence + 1 if it took
+                                                  // effect as it first ran (its results are what a chained run took)
     std::vector<EntryStats> entries;
     Stats stats;
     bool checkEnabled = false;

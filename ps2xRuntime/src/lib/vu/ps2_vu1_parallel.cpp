@@ -97,6 +97,7 @@ VU1Interpreter::Parallel::Parallel(VU1Interpreter &owner, uint32_t threadCount, 
         slots.push_back(std::move(slot));
     }
     writtenSets.resize(static_cast<size_t>(depth) * 2u);
+    cleanPlusOne.assign(writtenSets.size(), 0u);
     committedMemory.resize(kQwords * 16u);
     scratch.resize(kQwords * 16u);
     checkEnabled = envSet("PS2X_VU1_PARALLEL_CHECK");
@@ -191,12 +192,27 @@ void VU1Interpreter::Parallel::adoptPredecessor(Slot &slot)
     in.mac = x.mac;
     in.clip = x.clip;
     in.status = x.status;
+    // What the run before wrote (and the VIF did not write after it started) replaces what this run was given.
+    uint8_t *mem = slot.memory.data();
+    const uint8_t *predMem = pred.memory.data();
+    for (size_t word = 0; word < slot.adopted.size(); ++word)
+    {
+        uint64_t bits = from.memWritten[word] & ~slot.vifSincePred[word];
+        slot.adopted[word] = bits;
+        while (bits != 0u)
+        {
+            const uint32_t q = static_cast<uint32_t>(word) * 64u + lowestBit(bits);
+            bits &= bits - 1u;
+            std::memcpy(mem + q * 16u, predMem + q * 16u, 16u);
+        }
+    }
     // A redo of the run before may have been writing what was just copied: check it is still the run that ended.
     if (pred.finishedPlusOne.load(std::memory_order_acquire) != want || !pred.done.load(std::memory_order_acquire))
     {
         chainMissed.fetch_add(1u, std::memory_order_relaxed);
-        return; // inputsMatch() finds anything torn when this run takes effect
+        return; // inputsMatch() finds torn registers; adoptedValid stays false, so readsAhead() checks the memory
     }
+    slot.adoptedValid = true;
     chainAdopted.fetch_add(1u, std::memory_order_relaxed);
 }
 
@@ -521,11 +537,15 @@ bool VU1Interpreter::Parallel::inputsMatch(const Slot &slot) const
 bool VU1Interpreter::Parallel::readsAhead(const Slot &slot) const
 {
     QwordSet ahead{};
+    // LOCAL PATCH: what a chained run took from the run before is that run's result when it took effect as it ran.
+    const bool adoptedClean = slot.adoptedValid && slot.chainSequence + 1u == slot.sequence &&
+                              cleanPlusOne[slot.chainSequence % cleanPlusOne.size()] == slot.chainSequence + 1u;
     for (uint64_t run = slot.firstAhead; run < slot.sequence; ++run)
     {
         const QwordSet &written = writtenSets[run % writtenSets.size()];
+        const bool fromBefore = adoptedClean && run == slot.chainSequence;
         for (size_t word = 0; word < ahead.size(); ++word)
-            ahead[word] |= written[word];
+            ahead[word] |= fromBefore ? (written[word] & ~slot.adopted[word]) : written[word];
     }
     const ps2x::vu1c::Exec &x = slot.exec;
     for (size_t word = 0; word < ahead.size(); ++word)
@@ -652,6 +672,7 @@ bool VU1Interpreter::Parallel::commitRun(Slot &slot)
     }
 
     QwordSet &written = writtenSets[slot.sequence % writtenSets.size()];
+    cleanPlusOne[slot.sequence % cleanPlusOne.size()] = (ok && !slot.exact) ? slot.sequence + 1u : 0u;
     if (ok)
     {
         if (checkEnabled)
@@ -1278,10 +1299,25 @@ bool VU1Interpreter::runInParallel(bool mscal, uint8_t *vuCode, uint32_t codeSiz
         return !(value && value[0] == '0');
     }();
     slot.chainFrom = nullptr;
+    slot.adoptedValid = false;
     if (s_chain && sequence > p.committedRuns)
     {
         slot.chainFrom = &p.slotFor(sequence - 1u);
         slot.chainSequence = sequence - 1u;
+        // The VIF writes logged since the run before was started (they come after it).
+        slot.vifSincePred.fill(0u);
+        size_t from = p.log.size();
+        for (auto it = p.items.rbegin(); it != p.items.rend(); ++it)
+            if (it->run && it->sequence == sequence - 1u)
+            {
+                from = it->logPosition;
+                break;
+            }
+        for (size_t index = from; index < p.log.size(); ++index)
+        {
+            const uint32_t q = p.log[index].qword;
+            slot.vifSincePred[q / 64u] |= 1ull << (q % 64u);
+        }
     }
 
     if (p.items.empty())
