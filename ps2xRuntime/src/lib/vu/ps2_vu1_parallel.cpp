@@ -1044,6 +1044,13 @@ void VU1Interpreter::Parallel::prepare(Slot &slot, bool mscal, uint32_t entryPc,
     std::memcpy(x.acc, in.acc, sizeof(x.acc));
     x.q = in.q;
     x.i = in.i;
+    // LOCAL FIX: P and the EFU (exportCompiledState sets them; here they were left from the slot's last run, so runs
+    // reading P, as the Mac Anu program's entry 2198 does, computed with a stale P: PS2X_VU1_PARALLEL_CHECK mismatches).
+    x.p = in.p;
+    x.efuValid[0] = x.efuValid[1] = false;
+    x.efuReady[0] = x.efuReady[1] = 0u;
+    x.efuValue[0] = x.efuValue[1] = 0.0f;
+    x.efuResource = v.m_efuResourceReady;
     x.mac = in.mac;
     x.status = in.status;
     x.clip = in.clip;
