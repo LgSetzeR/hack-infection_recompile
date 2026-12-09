@@ -5,6 +5,7 @@
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
 #include "ps2_vu1_parallel.h"
+#include "ps2_vu0_native_dothack.h"
 
 #include <algorithm>
 #include <cfenv>
@@ -125,6 +126,19 @@ namespace
             std::fprintf(stderr, "[vu1-time] compiled_run=%.0f ms/s  of which gif_submit=%.0f ms/s (%llu packets, %llu KB)\n",
                          take(g_vu1Why.compiledNs) / 1.0e6, take(g_vu1Why.gifNs) / 1.0e6,
                          (unsigned long long)take(g_vu1Why.gifCalls), (unsigned long long)(take(g_vu1Why.gifBytes) / 1024u));
+            // LOCAL PATCH: native routines (ps2_vu1_native_dothack.cpp), all threads.
+            std::fprintf(stderr, "[vu1-native] runs=%llu declined=%llu (pending %llu, ready %llu, target %llu, count/budget %llu)\n",
+                         (unsigned long long)take(ps2x::vu1c::g_vu1NativeRuns),
+                         (unsigned long long)take(ps2x::vu1c::g_vu1NativeDeclined),
+                         (unsigned long long)take(ps2x::vu1c::g_vu1NativeDeclinedWhy[0]),
+                         (unsigned long long)take(ps2x::vu1c::g_vu1NativeDeclinedWhy[1]),
+                         (unsigned long long)take(ps2x::vu1c::g_vu1NativeDeclinedWhy[2]),
+                         (unsigned long long)take(ps2x::vu1c::g_vu1NativeDeclinedWhy[3]));
+            // LOCAL PATCH: the VU0 bounding-box micro programs (ps2_vu0_native_dothack.cpp); mismatches only with
+            // PS2X_VU0_NATIVE_CHECK=1, counted since the start.
+            std::fprintf(stderr, "[vu0-native] runs=%llu declined=%llu mismatches=%llu\n",
+                         (unsigned long long)take(ps2x::vu0n::g_runs), (unsigned long long)take(ps2x::vu0n::g_declined),
+                         (unsigned long long)ps2x::vu0n::g_mismatches.load());
             {
                 // LOCAL PATCH: FMACs that left the fast path for the exact (slow) one, by why and by instruction kind.
                 using namespace ps2x::vu1c;

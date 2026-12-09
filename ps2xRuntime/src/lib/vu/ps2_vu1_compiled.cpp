@@ -17,10 +17,13 @@ namespace ps2x::vu1c
         }
     }
 
+    // LOCAL PATCH: ps2_vu1_native_dothack.cpp (native versions of hot routines of a few programs).
+    const Program *nativeOverride(const Program *program);
+
     void registerProgram(const Program *program)
     {
         if (program)
-            registry().push_back(program);
+            registry().push_back(nativeOverride(program));
     }
 
     const Program *findProgram(const uint8_t *microMemory, uint32_t size)

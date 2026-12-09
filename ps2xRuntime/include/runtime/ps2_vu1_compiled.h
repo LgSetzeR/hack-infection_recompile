@@ -51,6 +51,11 @@ namespace ps2x::vu1c
         const char *e = std::getenv("PS2X_VU1_FAST");
         return e && e[0] != '\0' && e[0] != '0';
     }();
+    // LOCAL PATCH: native routines (ps2_vu1_native_dothack.cpp): switch (PS2X_VU1_NATIVE=0 turns it off) and counters.
+    extern bool g_vu1NativeEnabled;
+    extern std::atomic<uint64_t> g_vu1NativeRuns;
+    extern std::atomic<uint64_t> g_vu1NativeDeclined;
+    extern std::atomic<uint64_t> g_vu1NativeDeclinedWhy[4];
     inline std::atomic<uint64_t> g_exactCalls{0};
     inline std::atomic<uint64_t> g_exactReason[4]{}; // 0 zero result from nonzero operands, 1 out of range, 2 cancellation/other
     inline std::atomic<uint64_t> g_exactByKind[8]{}; // by FmacKind (0 ADD 1 SUB 2 MUL 3 MADD 4 MSUB 5 OPMSUB 6 OPMULA)

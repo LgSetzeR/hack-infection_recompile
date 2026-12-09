@@ -531,6 +531,28 @@ void EeScheduler::postEvent(EeEvent event)
 
 bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 {
+    // LOCAL PATCH: PS2X_EE_CYCLE_SCALE=<percent> scales what a checkpoint charges. Every loop back edge costs 32 EE
+    // cycles and every call 8, which is several times what a tight loop (.hack's ccUngzip) costs on hardware: the
+    // virtual clock ran ahead of the work, so loading screens crawled while the host sat idle. Lower is a faster EE.
+    // Default 25: measured on .hack, it took the save-to-field loads from minutes to seconds with no other change.
+    static const uint32_t s_cycleScale = []()
+    {
+        const char *value = std::getenv("PS2X_EE_CYCLE_SCALE");
+        const long percent = value ? std::strtol(value, nullptr, 10) : 25;
+        return static_cast<uint32_t>(std::clamp<long>(percent, 1, 1000));
+    }();
+    if (s_cycleScale != 100u)
+    {
+        static uint32_t s_remainder = 0u; // the executor thread is the only caller
+        const uint32_t scaled = cycles * s_cycleScale + s_remainder;
+        s_remainder = scaled % 100u;
+        cycles = scaled / 100u;
+        if (cycles == 0u)
+        {
+            // Nothing charged yet: still honour a pending event so interrupts are not delayed.
+            return m_checkpointPending.load(std::memory_order_acquire) || m_stopRequested.load(std::memory_order_acquire);
+        }
+    }
     accountCycles(cycles);
     if (m_hostSyncCountdown-- == 0u)
     {

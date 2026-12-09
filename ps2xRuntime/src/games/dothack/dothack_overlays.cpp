@@ -14,6 +14,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
+#include <algorithm>
+#include <unordered_map>
+#include <cmath>
 
 extern uint32_t g_ps2GuestHeapEndOverride;
 extern bool g_ps2EeSuspendNoNest;
@@ -259,6 +263,9 @@ namespace
         runtime.replaceFunction(kOpeningMain, &hookOpeningMain);
     }
 
+    void installLogic30Hooks(PS2Runtime &runtime); // 60 fps hybrid, see below
+    bool logic30Enabled();
+
     void selectOverlay(PS2Runtime &runtime, int kind, const char *name)
     {
         if (kind == g_current)
@@ -266,7 +273,12 @@ namespace
         runtime.unregisterFunctionRange(kOverlayBase, kOverlayEnd);
         switch (kind)
         {
-        case 1: ps2xRegisterOverlay_gcmn(runtime); g_ps2Vu1RecordArmed.store(true); break; // LOCAL DEBUG arm
+        case 1:
+            ps2xRegisterOverlay_gcmn(runtime);
+            g_ps2Vu1RecordArmed.store(true); // LOCAL DEBUG arm
+            if (logic30Enabled())
+                installLogic30Hooks(runtime);
+            break;
         case 2:
             ps2xRegisterOverlay_demo(runtime);
             installDemoHooks(runtime);
@@ -279,7 +291,7 @@ namespace
             return;
         }
         g_current = kind;
-        ps2x::hud::forceNarrow(kind == 3); // widescreen: the desktop is shown 4:3 between bars
+        ps2x::hud::forceNarrow(kind == 3 || kind == 2); // widescreen: the desktop and the title menus are shown 4:3 between bars
         std::fprintf(stderr, "[dothack] overlay %s (kind %d) active\n", name, kind);
     }
 
@@ -358,9 +370,423 @@ namespace
     constexpr uint32_t kWakeupThread = 0x001197D0u;
     PS2Runtime::RecompiledFunction g_originalWakeupThread = nullptr;
 
+    // LOCAL PATCH (60 fps, hybrid): with PS2X_DOTHACK_FPS=60 the game draws every vsync, but where it asked for 30 fps
+    // (SetFrameRate 2) its logic still steps once per frame. ccThControl (0x15A5C0) wakes each ccTscb task once per
+    // frame; on every other frame wake only the display tasks, so logic keeps its original 30 steps per second.
+    // On by default (it only acts with PS2X_DOTHACK_FPS=60 where the game asked for 30); PS2X_DOTHACK_LOGIC30=0 turns it off.
+    bool logic30Enabled()
+    {
+        static const bool s_on = []() { const char *v = std::getenv("PS2X_DOTHACK_LOGIC30"); return !v || v[0] != '0'; }();
+        return s_on;
+    }
+    bool g_logicFrameSkipped = false; // this frame's logic tasks stay asleep
+    bool g_logic30Active = false;     // the game asked for 30 fps and logic30 halves its logic
+    // With a menu open (ccMenuCtrl mode != -1) the logic draws the menu through many functions and changes the scene each
+    // frame, which a replay cannot reproduce. Then a skipped frame wakes no task at all and ccSystem::Ctrl presents
+    // nothing new (no swap, no DMA): the last logic frame stays on screen, as on the PS2 at 30 fps.
+    bool g_roundDuplicate = false;   // the tasks of the round about to run all stay asleep
+    bool g_presentDuplicate = false; // this ccSystem::Ctrl keeps the previous picture
+    template <uint32_t Func>
+    struct SkipOnDuplicate
+    {
+        static inline PS2Runtime::RecompiledFunction orig = nullptr;
+        static void hook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (g_presentDuplicate)
+            {
+                ctx->pc = GPR_U32(ctx, 31);
+                return;
+            }
+            orig(rdram, ctx, runtime);
+        }
+    };
+
+    // The logic tasks also draw: ccPlayer::Main ends in ccChar::Draw, the HUD comes from ccMenuCtrl::Disp. On a logic
+    // frame their draw calls are recorded with their arguments; on the next (skipped) frame they are replayed after the
+    // field is drawn, so characters and HUD are drawn again from the same state instead of vanishing.
+    struct RecordedDraw
+    {
+        uint32_t func;
+        __m128i gpr[8]; // a0-a3, t0-t3 (EABI arguments)
+        float fpr[8];   // f12-f19
+    };
+    std::vector<RecordedDraw> g_recordedDraws;
+    bool g_replayingDraws = false;
+    bool g_skippedTaskThread[256] = {}; // threads of the ccTscb tasks that sleep through skipped frames: only their draws are recorded
+    bool g_taskThread[256] = {};        // every thread ccThControl wakes (ccTscb tasks)
+    bool g_foreignDraw = false;         // a logic frame drew from a thread outside the tasks (ccLoadDispTh...): no redraw next
+    int g_ctrlThread = -1;              // the main loop thread (runs ccSystem::Ctrl every frame, skipped or not)
+    void noteDrawThread(PS2Runtime *runtime)
+    {
+        if (g_logic30Active && !g_logicFrameSkipped && !g_taskThread[runtime->eeScheduler().currentThreadId() & 0xFF] &&
+            runtime->eeScheduler().currentThreadId() != g_ctrlThread)
+            g_foreignDraw = true;
+    }
+    thread_local int t_recordDepth = 0;   // only the outermost recorded draw is kept (ccChar::Draw calls ccAnm::Draw)
+
+    template <uint32_t Func, int Slot>
+    struct DrawRecorder
+    {
+        static inline PS2Runtime::RecompiledFunction orig = nullptr;
+        static void hook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            struct DepthGuard { DepthGuard() { ++t_recordDepth; } ~DepthGuard() { --t_recordDepth; } };
+            noteDrawThread(runtime);
+            if (t_recordDepth == 0 && g_logic30Active && !g_logicFrameSkipped && !g_replayingDraws && g_recordedDraws.size() < 1024u &&
+                g_skippedTaskThread[runtime->eeScheduler().currentThreadId() & 0xFF])
+            {
+                RecordedDraw draw{};
+                draw.func = Func;
+                for (int i = 0; i < 8; ++i)
+                {
+                    draw.gpr[i] = ctx->r[4 + i];
+                    draw.fpr[i] = ctx->f[12 + i];
+                }
+                g_recordedDraws.push_back(draw);
+            }
+            DepthGuard guard;
+            orig(rdram, ctx, runtime);
+        }
+    };
+    using RecordCharDraw = DrawRecorder<0x0056B1C0u, 0>; // ccChar::Draw
+    using RecordMenuDisp = DrawRecorder<0x0051CFB0u, 1>; // ccMenuCtrl::Disp
+    using RecordMessageDisp = DrawRecorder<0x001A4730u, 2>; // ccMessage::Disp (dialog box)
+    using RecordEffDraw = DrawRecorder<0x0013BCB0u, 3>;   // ccEff::Draw (particles, effects)
+    using RecordClumpDraw = DrawRecorder<0x0013F470u, 4>; // ccClump::Draw
+    using RecordScFade = DrawRecorder<0x0015FB80u, 7>;    // ccScFade::SendPacket (screen fades of events)
+
+    PS2Runtime::RecompiledFunction recordedDrawFunction(uint32_t func)
+    {
+        switch (func)
+        {
+        case 0x0056B1C0u: return RecordCharDraw::orig;
+        case 0x0051CFB0u: return RecordMenuDisp::orig;
+        case 0x001A4730u: return RecordMessageDisp::orig;
+        case 0x0013BCB0u: return RecordEffDraw::orig;
+        case 0x0013F470u: return RecordClumpDraw::orig;
+        case 0x0015FB80u: return RecordScFade::orig;
+        default: return nullptr;
+        }
+    }
+
+
+    // ccTscb::Breath(this, frames) ends each task's frame. When ccThFieldDisp reaches it on a skipped frame it has just
+    // drawn the field: replay there, in a game task like the ones that recorded the draws (replaying them from
+    // ccThControl hung the game). The scheduler can preempt the thread inside a replayed draw (a C++ throw, then the
+    // thread resumes by pc), so each draw returns to a trampoline at kReplayReturn that carries on with the next one
+    // and finally runs the real Breath: the replay survives a preemption at any point.
+    constexpr uint32_t kBreath = 0x00159E10u, kCcThFieldDisp = 0x001A4430u;
+    constexpr uint32_t kReplayReturn = 0x000FFF00u; // below the game's code; registered as a dynamic function
+    PS2Runtime::RecompiledFunction g_origBreath = nullptr;
+    unsigned g_recordGeneration = 0; // bumped whenever the records are cleared
+    struct ReplayState
+    {
+        bool active = false;
+        size_t next = 0;
+        unsigned generation = 0;
+        uint32_t breathRa = 0;
+        __m128i args[8];
+    } g_replay;
+
+    void replayContinue(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        while (g_replay.active && g_replay.generation == g_recordGeneration && g_replay.next < g_recordedDraws.size())
+        {
+            const RecordedDraw draw = g_recordedDraws[g_replay.next++];
+            PS2Runtime::RecompiledFunction function = recordedDrawFunction(draw.func);
+            if (!function)
+                continue;
+            for (int i = 0; i < 8; ++i)
+            {
+                ctx->r[4 + i] = draw.gpr[i];
+                ctx->f[12 + i] = draw.fpr[i];
+            }
+            SET_GPR_U32(ctx, 31, kReplayReturn);
+            ctx->pc = draw.func;
+            function(rdram, ctx, runtime);
+            if (ctx->pc != kReplayReturn)
+                return; // the draw jumped elsewhere: the dispatcher follows ctx->pc
+        }
+        // Done (or the records changed under a preempted replay): run the Breath the replay was inserted before.
+        for (int i = 0; i < 8; ++i)
+            ctx->r[4 + i] = g_replay.args[i];
+        SET_GPR_U32(ctx, 31, g_replay.breathRa);
+        g_replay.active = false;
+        g_replayingDraws = false;
+        ctx->pc = kBreath;
+        g_origBreath(rdram, ctx, runtime);
+    }
+
+    void hookBreath(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        uint32_t taskFunc = 0u;
+        std::memcpy(&taskFunc, rdram + (GPR_U32(ctx, 4) & 0x01FFFFFFu), 4);
+        if (g_logicFrameSkipped && !g_roundDuplicate && taskFunc == kCcThFieldDisp && !g_recordedDraws.empty() && !g_replay.active)
+        {
+            g_replay.active = true;
+            g_replay.next = 0;
+            g_replay.generation = g_recordGeneration;
+            g_replay.breathRa = GPR_U32(ctx, 31);
+            for (int i = 0; i < 8; ++i)
+                g_replay.args[i] = ctx->r[4 + i];
+            g_replayingDraws = true;
+            replayContinue(rdram, ctx, runtime);
+            return;
+        }
+        g_origBreath(rdram, ctx, runtime);
+    }
+
+    // ccPad::Read (in ccSystem::Ctrl, every vsync) turns the pad state into "pressed this frame" edges. A press read on a
+    // skipped frame was consumed there and the logic never saw it, so on skipped frames the pad is not read: the logic
+    // samples it 30 times a second as on the PS2.
+    PS2Runtime::RecompiledFunction g_origPadRead = nullptr;
+    void hookPadRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (g_logicFrameSkipped)
+        {
+            ctx->pc = GPR_U32(ctx, 31);
+            return;
+        }
+        g_origPadRead(rdram, ctx, runtime);
+    }
+
+    // ccLoadDisp::allDisp (area/server banners while loading) draws from its own thread, outside the recorded tasks:
+    // a redrawn frame would lose it, so the in-between frames repeat the last picture while it is up.
+    PS2Runtime::RecompiledFunction g_origLoadDispAll = nullptr;
+    void hookLoadDispAll(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_foreignDraw = true;
+        g_origLoadDispAll(rdram, ctx, runtime);
+    }
+
+    void installLogic30Hooks(PS2Runtime &runtime)
+    {
+        if (!g_origBreath)
+        {
+            g_origBreath = runtime.lookupFunction(kBreath);
+            runtime.replaceFunction(kBreath, &hookBreath);
+            runtime.registerFunction(kReplayReturn, &replayContinue);
+            g_origLoadDispAll = runtime.lookupFunction(0x0019BA50u);
+            runtime.replaceFunction(0x0019BA50u, &hookLoadDispAll);
+            g_origPadRead = runtime.lookupFunction(0x00102D40u);
+            runtime.replaceFunction(0x00102D40u, &hookPadRead);
+        }
+        auto hookOnce = [&](uint32_t addr, PS2Runtime::RecompiledFunction &orig, PS2Runtime::RecompiledFunction hook)
+        {
+            PS2Runtime::RecompiledFunction current = runtime.lookupFunction(addr);
+            if (!current || current == hook)
+                return;
+            orig = current;
+            runtime.replaceFunction(addr, hook);
+        };
+        hookOnce(0x0056B1C0u, RecordCharDraw::orig, &RecordCharDraw::hook);
+        hookOnce(0x001A4730u, RecordMessageDisp::orig, &RecordMessageDisp::hook);
+        hookOnce(0x0051CFB0u, RecordMenuDisp::orig, &RecordMenuDisp::hook);
+        hookOnce(0x0015FB80u, RecordScFade::orig, &RecordScFade::hook);
+        hookOnce(0x0013BCB0u, RecordEffDraw::orig, &RecordEffDraw::hook);
+        hookOnce(0x0013F470u, RecordClumpDraw::orig, &RecordClumpDraw::hook);
+        // ccAnm::Draw is left out: ccChar::Draw already covers characters, and recording it blacked out ccLoadDispTh.
+    }
+    constexpr uint32_t kCcThControlWakeReturn = 0x0015A754u;
+    bool isDisplayTask(uint32_t func)
+    {
+        switch (func)
+        {
+        case 0x001A4430u: // ccThFieldDisp
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    // LOCAL PATCH (60 fps, motion): PS2X_DOTHACK_LOGIC30_INTERP=1 (implies the redraw + replay path). The logic still
+    // steps 30 times a second; the in-between frame is drawn half a step ahead (extrapolated from the last two logic
+    // frames) for the camera (the field's ccView) and for every ccCoord the logic positioned, then everything is put
+    // back before the next logic frame. Jumps (camera cuts, warps) are not extrapolated.
+    bool g_interpMode = false;
+    unsigned g_roundCounter = 0;     // bumped by ccSystem::Ctrl for each round
+    unsigned g_roundPrepared = ~0u;  // round whose start was handled
+    constexpr uint32_t kFieldViewPtr = 0x00379B3Cu;    // ccView* used by cameraSet (field camera)
+    constexpr uint32_t kViewBlock = 0x10u, kViewBlockSize = 0x210u; // the matrices ccView::SetView writes
+    struct ViewSnap { uint32_t view = 0; float m[kViewBlockSize / 4]; bool valid = false; };
+    ViewSnap g_viewPrev, g_viewCur;
+    bool g_viewApplied = false;
+    // The camera matrix itself (ccCam +0x10, set by ccCam::SetMatrix_PosTarget): ccAnm::Draw rebuilds its view from it.
+    struct CamSnap { uint32_t addr = 0; float m[16]; bool valid = false; };
+    CamSnap g_camPrev, g_camCur;
+    bool g_camApplied = false;
+    uint32_t mainCameraMatrix(uint8_t *rdram)
+    {
+        uint32_t base = 0u, cam = 0u;
+        std::memcpy(&base, rdram + 0x0037896Cu, 4); // gp-0x7184
+        if (base == 0u || base >= 0x02000000u) return 0u;
+        std::memcpy(&cam, rdram + base + 0x50u, 4);
+        return (cam != 0u && cam < 0x02000000u) ? cam + 0x10u : 0u;
+    }
+    struct CoordPos { float t[3]; };
+    std::unordered_map<uint32_t, CoordPos> g_coordLogic;  // translations set during the current logic round
+    std::unordered_map<uint32_t, CoordPos> g_coordPrevLogic, g_coordCurLogic;
+    std::vector<std::pair<uint32_t, CoordPos>> g_coordApplied; // coords moved for the in-between frame (true values)
+
+    template <uint32_t Func>
+    struct CoordRecorder
+    {
+        static inline PS2Runtime::RecompiledFunction orig = nullptr;
+        static void hook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t coord = GPR_U32(ctx, 4);
+            orig(rdram, ctx, runtime);
+            if (g_interpMode && g_logic30Active && !g_logicFrameSkipped && coord != 0u && coord < 0x02000000u)
+            {
+                CoordPos p;
+                std::memcpy(p.t, rdram + coord + 0x70u, 12); // local matrix row 3 = translation
+                g_coordLogic[coord] = p;
+            }
+        }
+    };
+
+    constexpr float kExtrapolate = 0.5f; // the in-between frame shows the motion half a logic step ahead
+    float *viewWords(uint8_t *rdram, uint32_t view) { return reinterpret_cast<float *>(rdram + view + kViewBlock); }
+
+    void restoreMotion(uint8_t *rdram)
+    {
+        if (g_viewApplied && g_viewCur.valid)
+            std::memcpy(viewWords(rdram, g_viewCur.view), g_viewCur.m, kViewBlockSize);
+        g_viewApplied = false;
+        if (g_camApplied && g_camCur.valid)
+            std::memcpy(rdram + g_camCur.addr, g_camCur.m, 64);
+        g_camApplied = false;
+        for (const auto &[coord, p] : g_coordApplied)
+        {
+            std::memcpy(rdram + coord + 0x70u, p.t, 12);
+            rdram[coord + 0x8Du] = 1; // recompute the world matrix from the restored local one
+        }
+        g_coordApplied.clear();
+    }
+
+    // Called once at the start of every round (first task ccThControl wakes).
+    void prepareRoundMotion(uint8_t *rdram)
+    {
+        restoreMotion(rdram);
+        if (!g_interpMode || !g_logic30Active)
+            return;
+        if (!g_logicFrameSkipped)
+            return; // a logic round: the true state is in memory again
+        if (g_roundDuplicate)
+            return;
+        // The logic round that just ended left state N in memory: N-1 is in the "cur" snapshots.
+        uint32_t view = 0u;
+        std::memcpy(&view, rdram + kFieldViewPtr, 4);
+        g_viewPrev = g_viewCur;
+        g_viewCur.valid = false;
+        if (view != 0u && view < 0x02000000u)
+        {
+            g_viewCur.view = view;
+            std::memcpy(g_viewCur.m, viewWords(rdram, view), kViewBlockSize);
+            g_viewCur.valid = true;
+        }
+        g_camPrev = g_camCur;
+        g_camCur.valid = false;
+        if (const uint32_t cm = mainCameraMatrix(rdram))
+        {
+            g_camCur.addr = cm;
+            std::memcpy(g_camCur.m, rdram + cm, 64);
+            g_camCur.valid = true;
+        }
+        if (g_camCur.valid && g_camPrev.valid && g_camPrev.addr == g_camCur.addr)
+        {
+            const float *a = g_camPrev.m, *b = g_camCur.m;
+            float rot = 0.0f, move = 0.0f;
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    rot = std::max(rot, std::fabs(b[r * 4 + c] - a[r * 4 + c]));
+            for (int c = 0; c < 3; ++c)
+                move = std::max(move, std::fabs(b[12 + c] - a[12 + c]));
+            if (rot < 0.25f && move < 400.0f && (rot > 0.0f || move > 0.0f))
+            {
+                float out[16];
+                for (int i = 0; i < 16; ++i)
+                    out[i] = b[i] + kExtrapolate * (b[i] - a[i]);
+                std::memcpy(rdram + g_camCur.addr, out, 64);
+                g_camApplied = true;
+            }
+        }
+        g_coordPrevLogic.swap(g_coordCurLogic);
+        g_coordCurLogic.swap(g_coordLogic);
+        g_coordLogic.clear();
+
+        if (g_viewCur.valid && g_viewPrev.valid && g_viewPrev.view == g_viewCur.view)
+        {
+            // world->view matrix (+0x10): reject cuts (big turn or big jump of the camera).
+            const float *a = g_viewPrev.m, *b = g_viewCur.m;
+            float rot = 0.0f, move = 0.0f;
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    rot = std::max(rot, std::fabs(b[r * 4 + c] - a[r * 4 + c]));
+            // Camera translation: the last row of world->screen (+0xD0), relative to its size (a cut jumps far).
+            for (int c = 0; c < 3; ++c)
+                move = std::max(move, std::fabs(b[60 + c] - a[60 + c]) / (std::fabs(b[60 + c]) + 1.0f));
+            const bool changed = std::memcmp(a, b, kViewBlockSize) != 0;
+            if (changed && rot < 0.25f && move < 0.3f)
+            {
+                float *out = viewWords(rdram, view);
+                for (uint32_t i = 0; i < kViewBlockSize / 4; ++i)
+                    out[i] = b[i] + kExtrapolate * (b[i] - a[i]);
+                g_viewApplied = true;
+            }
+        }
+        for (const auto &[coord, cur] : g_coordCurLogic)
+        {
+            auto it = g_coordPrevLogic.find(coord);
+            if (it == g_coordPrevLogic.end())
+                continue;
+            CoordPos now;
+            std::memcpy(now.t, rdram + coord + 0x70u, 12);
+            if (std::memcmp(now.t, cur.t, 12) != 0)
+                continue; // changed since the logic round (not ours to touch)
+            float d[3], len2 = 0.0f;
+            for (int i = 0; i < 3; ++i)
+            {
+                d[i] = cur.t[i] - it->second.t[i];
+                len2 += d[i] * d[i];
+            }
+            if (len2 == 0.0f || len2 > 200.0f * 200.0f)
+                continue;
+            g_coordApplied.push_back({coord, cur});
+            float ext[3];
+            for (int i = 0; i < 3; ++i)
+                ext[i] = cur.t[i] + kExtrapolate * d[i];
+            std::memcpy(rdram + coord + 0x70u, ext, 12);
+            rdram[coord + 0x8Du] = 1;
+        }
+    }
+
     void hookWakeupThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         EeScheduler &ee = runtime->eeScheduler();
+        if (GPR_U32(ctx, 31) == kCcThControlWakeReturn)
+        {
+            if (g_roundPrepared != g_roundCounter)
+            {
+                g_roundPrepared = g_roundCounter;
+                prepareRoundMotion(rdram);
+            }
+            uint32_t taskFunc = 0u;
+            std::memcpy(&taskFunc, rdram + (GPR_U32(ctx, 17) & 0x01FFFFFFu), 4);
+            g_skippedTaskThread[GPR_U32(ctx, 4) & 0xFFu] = !isDisplayTask(taskFunc);
+            g_taskThread[GPR_U32(ctx, 4) & 0xFFu] = true;
+        }
+        if (g_logicFrameSkipped && GPR_U32(ctx, 31) == kCcThControlWakeReturn)
+        {
+            uint32_t func = 0u;
+            std::memcpy(&func, rdram + (GPR_U32(ctx, 17) & 0x01FFFFFFu), 4); // $s1 = the ccTscb being woken
+            if (g_roundDuplicate || !isDisplayTask(func))
+            {
+                SET_GPR_U32(ctx, 2, GPR_U32(ctx, 4));
+                ctx->pc = GPR_U32(ctx, 31);
+                return;
+            }
+        }
         const int targetId = static_cast<int>(GPR_U32(ctx, 4));
         const GuestThread *target = ee.thread(targetId);
         const GuestThread *self = ee.thread(ee.currentThreadId());
@@ -522,8 +948,9 @@ namespace
     }
     void hookSetViewScreenClip(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        // The desktop (DESKTOP.PRG: mailer, news, board) is a 2D screen with a few 3D pieces: it stays 4:3 whole.
-        const float factor = (t_inAnmDraw > 0 || g_current == 3) ? 1.0f : ps2xWidescreenFactor();
+        // The desktop (DESKTOP.PRG: mailer, news, board) and the title / data load menus (DEMO.PRG) are 2D screens with a few
+        // 3D pieces (panels drawn through this camera, text not): they stay 4:3 whole.
+        const float factor = (t_inAnmDraw > 0 || g_current == 3 || g_current == 2) ? 1.0f : ps2xWidescreenFactor();
         const uint32_t ra = GPR_U32(ctx, 31);
         const uint32_t viewClip = GPR_U32(ctx, 5), clipScreen = GPR_U32(ctx, 6);
         if (factor < 0.999f)
@@ -571,8 +998,64 @@ namespace
         g_origSetFrameRate(rdram, ctx, runtime);
     }
 
+    constexpr uint32_t kCcSystemCtrl = 0x0010A5F0u;
+    PS2Runtime::RecompiledFunction g_origCcSystemCtrl = nullptr;
+    void hookCcSystemCtrl(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // logic30: decide whether the next frame steps the logic (see hookWakeupThread).
+        static const bool s_logic30 = logic30Enabled();
+        static const bool s_force60 = []() { const char *v = std::getenv("PS2X_DOTHACK_FPS"); return v && std::atoi(v) >= 60; }();
+        g_logic30Active = s_logic30 && s_force60 && g_requestedFrameRate >= 2;
+        g_logicFrameSkipped = g_logic30Active && !g_logicFrameSkipped;
+        {
+            uint32_t menuCtrl = 0u;
+            int16_t menuMode = -1;
+            std::memcpy(&menuCtrl, rdram + 0x00378C88u, 4); // ccMenuCtrl* at gp-0x6E68; +6 = current menu mode, -1 = none
+            if (menuCtrl != 0u && menuCtrl < 0x02000000u)
+                std::memcpy(&menuMode, rdram + menuCtrl + 6u, 2);
+            g_presentDuplicate = g_roundDuplicate;
+            g_ctrlThread = runtime->eeScheduler().currentThreadId();
+            // Default: every skipped frame repeats the last picture. Camera and objects only move on logic frames, so redrawing
+            // gained nothing visible and every effect the replay missed (event fades, menus) flickered at 30 Hz.
+            // PS2X_DOTHACK_LOGIC30_REPLAY=1 keeps the redraw + replay path (for later, with interpolated motion).
+            static const bool s_interp = std::getenv("PS2X_DOTHACK_LOGIC30_INTERP") != nullptr;
+            static const bool s_replayMode = s_interp || std::getenv("PS2X_DOTHACK_LOGIC30_REPLAY") != nullptr;
+            g_interpMode = s_interp;
+            ++g_roundCounter;
+            g_roundDuplicate = g_logicFrameSkipped && (!s_replayMode || menuMode != -1 || g_foreignDraw);
+            if (!g_logicFrameSkipped)
+                g_foreignDraw = false; // a new logic frame: look again
+        }
+        if (!g_logicFrameSkipped)
+        {
+            g_recordedDraws.clear(); // the next frame steps the logic and records its draws again
+            ++g_recordGeneration;
+        }
+        g_origCcSystemCtrl(rdram, ctx, runtime);
+    }
+
     void applyDothackInfection(PS2Runtime &runtime)
     {
+        if (!g_origCcSystemCtrl)
+        {
+            g_origCcSystemCtrl = runtime.lookupFunction(kCcSystemCtrl);
+            runtime.replaceFunction(kCcSystemCtrl, &hookCcSystemCtrl);
+        }
+        auto hookSkip = [&](uint32_t addr, PS2Runtime::RecompiledFunction &orig, PS2Runtime::RecompiledFunction hook)
+        {
+            if (!orig)
+            {
+                orig = runtime.lookupFunction(addr);
+                runtime.replaceFunction(addr, hook);
+            }
+        };
+        hookSkip(0x0010AC40u, SkipOnDuplicate<0x0010AC40u>::orig, &SkipOnDuplicate<0x0010AC40u>::hook); // ccSystem::SwapDoubleBuffer
+        hookSkip(0x00108570u, SkipOnDuplicate<0x00108570u>::orig, &SkipOnDuplicate<0x00108570u>::hook); // ccLayer::AddAll
+        hookSkip(0x0010AA80u, SkipOnDuplicate<0x0010AA80u>::orig, &SkipOnDuplicate<0x0010AA80u>::hook); // ccSystem::SendDMA
+        hookSkip(0x001382F0u, CoordRecorder<0x001382F0u>::orig, &CoordRecorder<0x001382F0u>::hook); // ccCoord::SetMatrix_PosRotZYX
+        hookSkip(0x00138120u, CoordRecorder<0x00138120u>::orig, &CoordRecorder<0x00138120u>::hook); // ccCoord::SetMatrix_PosRotZYXScale
+        hookSkip(0x00138240u, CoordRecorder<0x00138240u>::orig, &CoordRecorder<0x00138240u>::hook); // ccCoord::SetMatrix_PosRotXYZ
+        hookSkip(0x00138050u, CoordRecorder<0x00138050u>::orig, &CoordRecorder<0x00138050u>::hook); // ccCoord::SetMatrix_PosRotXYZScale
         if (!g_origSetFrameRate)
         {
             g_origSetFrameRate = runtime.lookupFunction(kSetFrameRate);

@@ -39,6 +39,7 @@
 #include "runtime/ps2_sysstats.h"
 #include "runtime/ps2_intro_video.h"
 #include "runtime/ps2_ingame_menu.h"
+#include "vu/ps2_vu0_native_dothack.h"
 #include <memory>
 #include <atomic>
 // LOCAL PATCH: declared at global scope; a block-scope extern inside the anonymous namespace below names a different variable under GCC.
@@ -2795,6 +2796,126 @@ void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
                        exception == EXCEPTION_TLB_REFILL);
 }
 
+// LOCAL DEBUG: PS2X_VU0_NATIVE_SELFTEST=<runs> runs the game's bounding-box micro programs (read from the ELF image in
+// RDRAM at 0x1de7a0) with random boxes, matrices and planes, natively and in a VU0 interpreter, and reports differences.
+namespace
+{
+    void vu0NativeSelfTest(PS2Runtime &runtime)
+    {
+        constexpr uint32_t kMicrocodeAddress = 0x1de7a0u;
+        const long long runs = std::max(1ll, std::atoll(std::getenv("PS2X_VU0_NATIVE_SELFTEST")));
+        std::vector<uint8_t> code(PS2_VU0_CODE_SIZE, 0u);
+        std::memcpy(code.data(), runtime.memory().getRDRAM() + kMicrocodeAddress, 0x400u);
+        std::vector<uint8_t> nativeData(PS2_VU0_DATA_SIZE), interpData(PS2_VU0_DATA_SIZE);
+        VU1Interpreter vu(VU1Interpreter::Unit::VU0);
+        uint64_t seed = 0x9E3779B97F4A7C15ull;
+        const auto rnd = [&seed]()
+        {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            return seed;
+        };
+        const auto value = [&rnd](float scale)
+        {
+            const uint64_t r = rnd();
+            if ((r & 15u) == 0u)
+                return 0.0f; // zero lanes exercise the Z flags
+            if ((r & 15u) == 1u)
+                return -0.0f;
+            return (static_cast<float>((r >> 8) & 0xFFFFFFu) / 16777216.0f * 2.0f - 1.0f) * scale;
+        };
+        uint64_t ran = 0, declined = 0, mismatched = 0, results[3] = {};
+        const uint64_t mismatchesBefore = ps2x::vu0n::g_mismatches.load();
+        for (long long n = 0; n < runs; ++n)
+        {
+            auto base = std::make_unique<R5900Context>();
+            std::memset(base.get(), 0, sizeof(R5900Context));
+            const float pos = (rnd() & 1u) ? 1000.0f : 10.0f;
+            for (int r = 1; r < 32; ++r)
+                base->vu0_vf[r] = _mm_set_ps(value(pos), value(pos), value(pos), value(pos));
+            for (int r = 1; r <= 3; ++r)
+                base->vu0_vf[r] = _mm_set_ps(value(1.0f), value(2.0f), value(2.0f), value(2.0f));
+            base->vu0_vf[4] = _mm_set_ps(value(pos), value(pos), value(pos), value(pos));
+            for (int r = 13; r <= 16; ++r)
+                base->vu0_vf[r] = _mm_set_ps(value(pos), value(2.0f), value(2.0f), value(2.0f));
+            if (rnd() & 1u)
+            {
+                // A view volume: inner planes -a..a, -b..b on x/y and near..far on w, outer ones wider.
+                const float a = 0.5f + std::fabs(value(2.0f)), b = 0.5f + std::fabs(value(2.0f));
+                const float nearW = std::fabs(value(5.0f)), farW = nearW + 1.0f + std::fabs(value(pos));
+                base->vu0_vf[13] = _mm_set_ps(nearW, 0.0f, -b, -a);
+                base->vu0_vf[14] = _mm_set_ps(farW, 0.0f, b, a);
+                base->vu0_vf[15] = _mm_set_ps(nearW * 0.5f, 0.0f, -2.0f * b, -2.0f * a);
+                base->vu0_vf[16] = _mm_set_ps(farW * 2.0f, 0.0f, 2.0f * b, 2.0f * a);
+                base->vu0_vf[1] = _mm_set_ps(0.0f, value(1.0f), value(1.0f), value(1.0f));
+                base->vu0_vf[2] = _mm_set_ps(0.0f, value(1.0f), value(1.0f), value(1.0f));
+                base->vu0_vf[3] = _mm_set_ps(1.0f, value(1.0f), value(1.0f), value(1.0f));
+                base->vu0_vf[4] = _mm_set_ps(std::fabs(value(pos)), value(pos * 0.2f), value(pos * 0.2f), value(pos * 0.2f));
+                const float c = pos * 0.05f;
+                const __m128 lo = _mm_set_ps(1.0f, value(pos * 0.2f), value(pos * 0.2f), value(pos * 0.2f));
+                const __m128 size = _mm_set_ps(0.0f, std::fabs(value(c)), std::fabs(value(c)), std::fabs(value(c)));
+                base->vu0_vf[18] = lo;
+                base->vu0_vf[19] = _mm_add_ps(lo, size);
+                base->vu0_vf[20] = _mm_sub_ps(lo, size);
+                base->vu0_vf[21] = lo;
+            }
+            base->vu0_acc = _mm_set_ps(value(pos), value(pos), value(pos), value(pos));
+            base->vu0_status = static_cast<uint16_t>(rnd() & 0xFFFu);
+            base->vu0_mac_flags = static_cast<uint32_t>(rnd() & 0xFFu);
+            base->vu0_q = 1.0f;
+            base->vu0_r = _mm_castsi128_ps(_mm_set1_epi32(0x3F800000));
+            for (int i = 1; i < 16; ++i)
+                base->vi[i] = static_cast<uint16_t>(rnd());
+            for (uint32_t i = 0; i < PS2_VU0_DATA_SIZE; i += 4u)
+            {
+                const float f = value(pos);
+                std::memcpy(&interpData[i], &f, 4);
+            }
+            nativeData = interpData;
+            const uint32_t startPC = (rnd() & 1u) ? 0x0f8u : 0x000u;
+
+            R5900Context nativeCtx = *base;
+            R5900Context interpCtx = *base;
+            if (!ps2x::vu0n::run(&nativeCtx, code.data(), nativeData.data(), startPC))
+            {
+                ++declined;
+                continue;
+            }
+            vu.reset();
+            copyVu0ContextToState(&interpCtx, vu.state());
+            vu.execute(code.data(), PS2_VU0_CODE_SIZE, interpData.data(), PS2_VU0_DATA_SIZE, runtime.gs(),
+                       &runtime.memory(), startPC, 0u, interpCtx.vu0_itop, 4096);
+            copyVu0StateToContext(vu.state(), &interpCtx);
+            ++ran;
+            ++results[interpCtx.vi[1] < 3u ? interpCtx.vi[1] : 0u];
+            if (!ps2x::vu0n::compare(nativeCtx, interpCtx, nativeData.data(), interpData.data(), startPC))
+            {
+                if (++mismatched <= 2u)
+                {
+                    const auto hex = [](const char *name, const __m128 &v)
+                    {
+                        alignas(16) uint32_t w[4];
+                        _mm_store_si128(reinterpret_cast<__m128i *>(w), _mm_castps_si128(v));
+                        std::fprintf(stderr, "[vu0-native]   %s %08x %08x %08x %08x\n", name, w[0], w[1], w[2], w[3]);
+                    };
+                    hex("vf1", base->vu0_vf[1]);
+                    hex("vf2", base->vu0_vf[2]);
+                    hex("vf3", base->vu0_vf[3]);
+                    hex("vf4", base->vu0_vf[4]);
+                    hex("corner(vf20 after)", interpCtx.vu0_vf[20]);
+                    hex("vf21 native", nativeCtx.vu0_vf[21]);
+                    hex("vf21 interp", interpCtx.vu0_vf[21]);
+                }
+            }
+        }
+        std::fprintf(stderr, "[vu0-native] self-test: %llu compared, %llu declined, %llu mismatched (answers 0/1/2: %llu/%llu/%llu)\n",
+                     (unsigned long long)ran, (unsigned long long)declined, (unsigned long long)mismatched,
+                     (unsigned long long)results[0], (unsigned long long)results[1], (unsigned long long)results[2]);
+        ps2x::vu0n::g_mismatches.store(mismatchesBefore);
+    }
+}
+
 void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
 {
     (void)rdram;
@@ -2809,6 +2930,36 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
         return;
     }
 
+    // LOCAL PATCH: the game's bounding-box micro programs run natively (lib/vu/ps2_vu0_native_dothack.cpp).
+    std::unique_ptr<R5900Context> nativeCtx;
+    std::vector<uint8_t> nativeData;
+    if (ps2x::vu0n::enabled())
+    {
+        if (!ps2x::vu0n::checking())
+        {
+            if (ps2x::vu0n::run(ctx, vu0Code, vu0Data, startPC))
+            {
+                ps2x::vu0n::g_runs.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            if (startPC == 0x0f8u || startPC == 0x000u)
+                ps2x::vu0n::g_declined.fetch_add(1, std::memory_order_relaxed);
+        }
+        else
+        {
+            nativeCtx = std::make_unique<R5900Context>(*ctx);
+            nativeData.assign(vu0Data, vu0Data + PS2_VU0_DATA_SIZE);
+            if (ps2x::vu0n::run(nativeCtx.get(), vu0Code, nativeData.data(), startPC))
+                ps2x::vu0n::g_runs.fetch_add(1, std::memory_order_relaxed);
+            else
+            {
+                nativeCtx.reset();
+                if (startPC == 0x0f8u || startPC == 0x000u)
+                    ps2x::vu0n::g_declined.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
     m_vu0.reset();
     copyVu0ContextToState(ctx, m_vu0.state());
     m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
@@ -2816,6 +2967,8 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
                   m_gs, &m_memory,
                   startPC, 0u, ctx->vu0_itop, 4096);
     copyVu0StateToContext(m_vu0.state(), ctx);
+    if (nativeCtx)
+        ps2x::vu0n::compare(*nativeCtx, *ctx, nativeData.data(), vu0Data, startPC);
     // LOCAL DEBUG: PS2X_VU0_MICRO_TRACE=1 logs the first runs of each VU0 micro program start address.
     static const bool s_trace = std::getenv("PS2X_VU0_MICRO_TRACE") != nullptr;
     if (s_trace)
@@ -4589,6 +4742,23 @@ void PS2Runtime::run()
             }
             else if (combo && !ps2x::ingame::isOpen())
                 ps2x::ingame::open(hwnd);
+            {
+                static bool s_vu0SelfTestDone = false;
+                if (!s_vu0SelfTestDone && std::getenv("PS2X_VU0_NATIVE_SELFTEST"))
+                {
+                    s_vu0SelfTestDone = true;
+                    vu0NativeSelfTest(*this);
+                }
+            }
+            // LOCAL PATCH: F9 read here too. CaptureOnHotkey runs where raylib's key state is not polled (the Vulkan
+            // presenter), so F9 never reached it there; arming the trace tick is what PS2X_VU1_RECORD_ON_F9 waits for.
+            if (IsKeyPressed(KEY_F9))
+            {
+                extern std::atomic<long long> g_ps2CaptureTraceTick;
+                static long long s_f9Count = 0;
+                g_ps2CaptureTraceTick.store(1000000000ll + (++s_f9Count), std::memory_order_relaxed);
+                std::fprintf(stderr, "[F9] pressed (main loop)\n");
+            }
             // LOCAL PATCH: mouse camera. While the window has the focus and the F1 menu is shut, the pointer is captured and
             // its movement becomes the pad's right stick (Pad.cpp adds it to I J K L). F10 switches it on and off; the
             // [input] mouse_look and mouse_sensitivity settings are the defaults.

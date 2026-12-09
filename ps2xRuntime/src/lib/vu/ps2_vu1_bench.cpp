@@ -399,6 +399,87 @@ namespace ps2x
         std::fprintf(stderr, "[bench] pass 1: %llu cycles in %zu runs (avg %.0f), CHECKSUM %016llx\n",
                      static_cast<unsigned long long>(cycles1), runs.size(), static_cast<double>(cycles1) / runs.size(),
                      static_cast<unsigned long long>(total));
+        std::fprintf(stderr, "[bench] native routines: %llu runs native, %llu declined (PS2X_VU1_NATIVE=%d)\n",
+                     static_cast<unsigned long long>(ps2x::vu1c::g_vu1NativeRuns.load()),
+                     static_cast<unsigned long long>(ps2x::vu1c::g_vu1NativeDeclined.load()),
+                     ps2x::vu1c::g_vu1NativeEnabled ? 1 : 0);
+
+        // LOCAL PATCH: PS2X_VU1_NATIVE_CHECK=1: every run with the native routines and with the translated program only;
+        // state, data memory, GIF packets and cycles must be identical.
+        if (std::getenv("PS2X_VU1_NATIVE_CHECK"))
+        {
+            const bool savedEnabled = ps2x::vu1c::g_vu1NativeEnabled;
+            size_t mismatches = 0, nativeRuns = 0;
+            std::vector<uint8_t> gifA, gifB, dataA;
+            for (size_t index = 0; index < runs.size(); ++index)
+            {
+                const Run &run = runs[index];
+                const uint64_t nativeBefore = ps2x::vu1c::g_vu1NativeRuns.load();
+                ps2x::vu1c::g_vu1NativeEnabled = true;
+                gifA.clear();
+                vu1.setGifCapture(&gifA);
+                const uint64_t cyclesA = replay(run);
+                vu1.setGifCapture(nullptr);
+                const VU1State stateA = vu1.state();
+                dataA.assign(mem.getVU1Data(), mem.getVU1Data() + PS2_VU1_DATA_SIZE);
+                if (ps2x::vu1c::g_vu1NativeRuns.load() == nativeBefore)
+                    continue;
+                ++nativeRuns;
+                ps2x::vu1c::g_vu1NativeEnabled = false;
+                gifB.clear();
+                vu1.setGifCapture(&gifB);
+                const uint64_t cyclesB = replay(run);
+                vu1.setGifCapture(nullptr);
+                const VU1State &stateB = vu1.state();
+                const uint8_t *dataB = mem.getVU1Data();
+                const bool same = cyclesA == cyclesB && gifA == gifB &&
+                                  std::memcmp(dataA.data(), dataB, PS2_VU1_DATA_SIZE) == 0 &&
+                                  checksum(stateA, dataA.data(), PS2_VU1_DATA_SIZE) ==
+                                      checksum(stateB, dataB, PS2_VU1_DATA_SIZE);
+                if (same)
+                    continue;
+                if (++mismatches > 8)
+                    continue;
+                uint32_t zBits = 0;
+                std::memcpy(&zBits, &run.state.vf[16][2], sizeof(zBits));
+                std::fprintf(stderr, "[native-check] run %zu (MSCAL %04x -> %04x): cycles native %llu translated %llu, gif %zu/%zu bytes%s\n",
+                             index, run.startPC, (zBits & 0xFFFFu) * 8u, static_cast<unsigned long long>(cyclesA),
+                             static_cast<unsigned long long>(cyclesB), gifA.size(), gifB.size(), gifA == gifB ? "" : " DIFFER");
+                for (int r = 0; r < 32; ++r)
+                    for (int c = 0; c < 4; ++c)
+                        if (std::memcmp(&stateA.vf[r][c], &stateB.vf[r][c], 4) != 0)
+                            std::fprintf(stderr, "[native-check]   vf%d[%d]: native %08x (%g) translated %08x (%g)\n", r, c,
+                                         ps2x::vu1c::floatBits(stateA.vf[r][c]), stateA.vf[r][c],
+                                         ps2x::vu1c::floatBits(stateB.vf[r][c]), stateB.vf[r][c]);
+                for (int r = 0; r < 16; ++r)
+                    if (std::memcmp(&stateA.vi[r], &stateB.vi[r], sizeof(stateA.vi[r])) != 0)
+                        std::fprintf(stderr, "[native-check]   vi%d differs\n", r);
+                for (int c = 0; c < 4; ++c)
+                    if (std::memcmp(&stateA.acc[c], &stateB.acc[c], 4) != 0)
+                        std::fprintf(stderr, "[native-check]   acc[%d]: native %08x translated %08x\n", c,
+                                     ps2x::vu1c::floatBits(stateA.acc[c]), ps2x::vu1c::floatBits(stateB.acc[c]));
+                if (std::memcmp(&stateA.q, &stateB.q, 4) != 0)
+                    std::fprintf(stderr, "[native-check]   q: native %g translated %g\n", stateA.q, stateB.q);
+                if (stateA.mac != stateB.mac || stateA.status != stateB.status || stateA.clip != stateB.clip)
+                    std::fprintf(stderr, "[native-check]   mac %x/%x status %x/%x clip %x/%x\n", stateA.mac, stateB.mac,
+                                 stateA.status, stateB.status, stateA.clip, stateB.clip);
+                if (stateA.pc != stateB.pc)
+                    std::fprintf(stderr, "[native-check]   pc %x/%x\n", stateA.pc, stateB.pc);
+                int shown = 0;
+                for (uint32_t q = 0; q < PS2_VU1_DATA_SIZE / 16u && shown < 6; ++q)
+                    if (std::memcmp(dataA.data() + q * 16u, dataB + q * 16u, 16u) != 0)
+                    {
+                        const uint32_t *a = reinterpret_cast<const uint32_t *>(dataA.data() + q * 16u);
+                        const uint32_t *bq = reinterpret_cast<const uint32_t *>(dataB + q * 16u);
+                        std::fprintf(stderr, "[native-check]   mem qword %03x: native %08x %08x %08x %08x translated %08x %08x %08x %08x\n",
+                                     q, a[0], a[1], a[2], a[3], bq[0], bq[1], bq[2], bq[3]);
+                        ++shown;
+                    }
+            }
+            ps2x::vu1c::g_vu1NativeEnabled = savedEnabled;
+            std::fprintf(stderr, "[native-check] %zu runs went native, %zu differ from the translated program\n", nativeRuns,
+                         mismatches);
+        }
 
         // Timing passes, per program.
         struct Timing
@@ -408,6 +489,18 @@ namespace ps2x
             size_t runs = 0;
         };
         std::map<std::string, Timing> timing;
+        // LOCAL PATCH: also per start PC (MSCAL kind) and, for a start that jumps through vf16.z (the .hack batch
+        // dispatchers), per jump target: which routines carry the time.
+        std::map<std::string, Timing> perEntry;
+        const auto entryKey = [](const Run &run)
+        {
+            char key[64];
+            uint32_t zBits = 0;
+            std::memcpy(&zBits, &run.state.vf[16][2], sizeof(zBits));
+            std::snprintf(key, sizeof(key), "%s %04x  vf16.z->%04x", run.kind ? "MSCNT" : "MSCAL", run.startPC,
+                          (zBits & 0xFFFFu) * 8u);
+            return std::string(key);
+        };
         // PS2X_VU1_BENCH_PASSES=<n> (default 8); with PS2X_PROFILE set this thread is sampled too (a long run, e.g. 400
         // passes, gives the profiler's per-function and per-line report of the translated code).
         const char *passesText = std::getenv("PS2X_VU1_BENCH_PASSES");
@@ -428,6 +521,10 @@ namespace ps2x
                 t.ns += ns;
                 t.cycles += c;
                 ++t.runs;
+                Timing &e = perEntry[entryKey(run)];
+                e.ns += ns;
+                e.cycles += c;
+                ++e.runs;
                 totalNs += ns;
                 totalCycles += c;
             }
@@ -435,6 +532,14 @@ namespace ps2x
         for (const auto &[name, t] : timing)
             std::fprintf(stderr, "[bench]   %-28s runs=%zu avg %.0f cycles  %.2f ns/cycle  (%.0f ns/run)\n", name.c_str(),
                          t.runs, static_cast<double>(t.cycles) / t.runs, t.ns / t.cycles, t.ns / t.runs);
+        {
+            std::vector<std::pair<std::string, Timing>> sorted(perEntry.begin(), perEntry.end());
+            std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a.second.ns > b.second.ns; });
+            for (const auto &[key, t] : sorted)
+                std::fprintf(stderr, "[bench-entry] %s  runs=%zu  %.1f%% of the time  avg %.0f cycles  %.2f ns/cycle  %.0f ns/run\n",
+                             key.c_str(), t.runs / static_cast<size_t>(passes), 100.0 * t.ns / totalNs,
+                             static_cast<double>(t.cycles) / t.runs, t.ns / t.cycles, t.ns / t.runs);
+        }
         std::fprintf(stderr, "[bench] ALL: %.2f ns/cycle  = %.1f million cycles/s on one core (60 fps needs ~380)\n",
                      totalNs / totalCycles, 1000.0 / (totalNs / totalCycles));
         ps2x::vu1c::printExactStats();

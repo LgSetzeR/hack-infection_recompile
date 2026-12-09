@@ -399,6 +399,8 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_compiled.cpp
     src/lib/vu/ps2_vu1_parallel.cpp
     src/lib/vu/ps2_vu1_bench.cpp
+    src/lib/vu/ps2_vu1_native_dothack.cpp
+    src/lib/vu/ps2_vu0_native_dothack.cpp
     src/lib/ps2_sysstats.cpp
     src/lib/ps2_intro_video.cpp
     src/lib/ps2_ingame_menu.cpp

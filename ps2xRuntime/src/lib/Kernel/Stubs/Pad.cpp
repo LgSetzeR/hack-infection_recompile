@@ -235,16 +235,18 @@ namespace ps2_stubs
             static const bool s_scriptInStage = []()
             {
                 const char *value = std::getenv("PS2X_PAD_SCRIPT_IN_STAGE");
-                return value && value[0] == '1';
+                return value && (value[0] == '1' || value[0] == '2');
             }();
             const bool stageRunning = ::g_ps2StageDetected.load(std::memory_order_relaxed);
             if (stageRunning && !s_scriptInStage)
                 return;
+            // =2 also lets START through in the stage (to skip cutscenes in a scripted test).
+            static const bool s_startInStage = []() { const char *v = std::getenv("PS2X_PAD_SCRIPT_IN_STAGE"); return v && v[0] == '2'; }();
             for (const PadScriptStep &step : padScript())
             {
                 if (tick >= step.from && tick <= step.to)
                 {
-                    setButton(state, stageRunning ? static_cast<uint16_t>(step.mask & ~kPadBtnStart) : step.mask, true);
+                    setButton(state, stageRunning && !s_startInStage ? static_cast<uint16_t>(step.mask & ~kPadBtnStart) : step.mask, true);
                     if (step.stickX != 0)
                         state.lx = step.stickX < 0 ? 0u : 255u;
                     if (step.stickY != 0)

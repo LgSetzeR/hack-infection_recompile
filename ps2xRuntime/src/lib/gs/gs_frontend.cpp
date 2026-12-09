@@ -33,6 +33,25 @@ static size_t g_hostReadPos = 0u;
 
 namespace
 {
+    bool drawTraceActive(const GSRegisters *privRegs);
+
+    // LOCAL PATCH: vertex data registers (PACKED descriptors and A+D addresses use the same numbers): RGBAQ, ST, UV,
+    // XYZF2, XYZ2, FOG, XYZF3, XYZ3.
+    inline bool isVertexDataReg(uint32_t reg)
+    {
+        return (reg >= 0x01u && reg <= 0x05u) || reg == 0x0Au || reg == 0x0Cu || reg == 0x0Du;
+    }
+
+    // LOCAL PATCH: with another renderer drawing (pgs::exclusive), vertexKick no longer builds batches, so the vertex
+    // registers fed nothing: the GIF parse on the VIF1 thread skips them (most of a VU1 packet is ST/RGBAQ/XYZ2) and
+    // only keeps the registers with side effects (PRIM, contexts, transfers, SIGNAL/FINISH/LABEL...).
+    // PS2X_GS_FULL_PARSE=1 or a draw trace parse everything.
+    bool leanGifParse(const GSRegisters *privRegs)
+    {
+        static const bool s_full = std::getenv("PS2X_GS_FULL_PARSE") != nullptr;
+        return !s_full && ps2x::pgs::exclusive() && !drawTraceActive(privRegs);
+    }
+
     // Diagnostics: PS2X_GS_DRAW_TRACE=<vsync> logs every primitive and image
     // transfer submitted from that VSync on (<vsync>:<count>, default 2).
     bool drawTraceActive(const GSRegisters *privRegs)
@@ -1086,6 +1105,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
         }
     });
 
+    const bool lean = leanGifParse(m_privRegs);
     uint32_t offset = 0;
     while (offset + 16 <= sizeBytes)
     {
@@ -1115,6 +1135,21 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
         if (flg == GIF_FMT_PACKED)
         {
+            if (lean)
+            {
+                // A tag of vertex data and NOPs only: nothing to parse.
+                bool vertexOnly = true;
+                for (uint32_t r = 0; r < nreg; ++r)
+                    vertexOnly = vertexOnly && (isVertexDataReg(regs[r]) || regs[r] == 0x0Fu);
+                if (vertexOnly)
+                {
+                    const uint64_t bytes = static_cast<uint64_t>(nloop) * nreg * 16u;
+                    if (offset + bytes > sizeBytes)
+                        return;
+                    offset += static_cast<uint32_t>(bytes);
+                    continue;
+                }
+            }
             for (uint32_t loop = 0; loop < nloop; ++loop)
             {
                 for (uint32_t r = 0; r < nreg; ++r)
@@ -1124,6 +1159,8 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                     uint64_t lo = loadLE64(data + offset);
                     uint64_t hi = loadLE64(data + offset + 8);
                     offset += 16;
+                    if (lean && (isVertexDataReg(regs[r]) || (regs[r] == 0x0Eu && isVertexDataReg(hi & 0xFFu))))
+                        continue;
                     writeRegisterPacked(regs[r], lo, hi);
                 }
             }
@@ -1136,6 +1173,11 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                 {
                     if (offset + 8 > sizeBytes)
                         return;
+                    if (lean && isVertexDataReg(regs[r]))
+                    {
+                        offset += 8;
+                        continue;
+                    }
                     writeRegisterUnlocked(regs[r], loadLE64(data + offset));
                     offset += 8;
                 }
@@ -1163,6 +1205,7 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     if (!validatePackedGifPacket(data, sizeBytes))
         return false;
 
+    const bool lean = leanGifParse(m_privRegs);
     const bool processed = visitPackedGifPacket(data, sizeBytes, [&](const PackedGifPacketTag &tag)
                                                 {
         m_curQ = 1.0f;
@@ -1181,6 +1224,8 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                 const uint64_t lo = loadLE64(data + offset);
                 const uint64_t hi = loadLE64(data + offset + 8u);
                 offset += 16u;
+                if (lean && (isVertexDataReg(tag.regs[r]) || (tag.regs[r] == 0x0Eu && isVertexDataReg(hi & 0xFFu))))
+                    continue;
                 writeRegisterPacked(tag.regs[r], lo, hi);
             }
         }

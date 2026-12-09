@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -78,6 +79,26 @@ namespace ps2x::pgs
             bool pending = false;
         };
 
+        // LOCAL PATCH: the privileged registers as they were when a VSync was queued (the GS thread runs behind).
+        struct Priv
+        {
+            uint64_t pmode = 0, smode1 = 0, smode2 = 0, srfsh = 0, synch1 = 0, synch2 = 0, syncv = 0;
+            uint64_t dispfb1 = 0, display1 = 0, dispfb2 = 0, display2 = 0, extbuf = 0, extdata = 0, extwrite = 0;
+            uint64_t bgcolor = 0, csr = 0, imr = 0, busdir = 0, siglblid = 0, vsyncTick = 0;
+        };
+
+        Priv snapshot(const GSRegisters &r)
+        {
+            Priv p;
+            p.pmode = r.pmode; p.smode1 = r.smode1; p.smode2 = r.smode2; p.srfsh = r.srfsh;
+            p.synch1 = r.synch1; p.synch2 = r.synch2; p.syncv = r.syncv;
+            p.dispfb1 = r.dispfb1; p.display1 = r.display1; p.dispfb2 = r.dispfb2; p.display2 = r.display2;
+            p.extbuf = r.extbuf; p.extdata = r.extdata; p.extwrite = r.extwrite; p.bgcolor = r.bgcolor;
+            p.csr = r.csr.load(std::memory_order_relaxed); p.imr = r.imr; p.busdir = r.busdir; p.siglblid = r.siglblid;
+            p.vsyncTick = r.vsyncTick.load();
+            return p;
+        }
+
         struct State
         {
             std::mutex mutex;
@@ -116,6 +137,8 @@ namespace ps2x::pgs
 
         // -1 until the first packet starts the backend, then 1 (running) or 0 (failed).
         std::atomic<int> g_started{-1};
+        // The privileged registers, read without the state mutex when a VSync is queued.
+        std::atomic<GSRegisters *> g_regs{nullptr};
 
         bool wanted()
         {
@@ -256,11 +279,8 @@ namespace ps2x::pgs
             return display;
         }
 
-        void copyPrivilegedLocked(State &s)
+        void copyPrivilegedLocked(State &s, const Priv *r)
         {
-            const GSRegisters *r = s.regs;
-            if (!r)
-                return;
             PrivRegisterState &p = s.gs.get_priv_register_state();
             const auto put = [](auto &dst, uint64_t value) { std::memcpy(&dst, &value, sizeof(value)); };
             // NTSC when the game never programmed the CRTC itself.
@@ -280,7 +300,7 @@ namespace ps2x::pgs
             put(p.extdata, r->extdata);
             put(p.extwrite, r->extwrite);
             put(p.bgcolor, r->bgcolor);
-            put(p.csr, r->csr.load(std::memory_order_relaxed));
+            put(p.csr, r->csr);
             put(p.imr, r->imr);
             put(p.busdir, r->busdir);
             put(p.siglblid, r->siglblid);
@@ -457,13 +477,13 @@ namespace ps2x::pgs
         decoder->cv.notify_one();
     }
 
-    void readDepthLocked(State &s)
+    void readDepthLocked(State &s, const Priv &priv)
     {
         const auto &regs = s.gs.get_register_state();
         const auto &zbuf = regs.ctx[0].zbuf.desc;
         const uint32_t fbw = std::max<uint32_t>(1u, regs.ctx[0].frame.desc.FBW);
         const uint32_t zpsm = zbuf.PSM | 0x30u;
-        const uint64_t display = s.regs->display2 ? s.regs->display2 : s.regs->display1;
+        const uint64_t display = priv.display2 ? priv.display2 : priv.display1;
         uint32_t width = static_cast<uint32_t>((display >> 32) & 0xFFFu) + 1u;
         uint32_t height = static_cast<uint32_t>((display >> 44) & 0x7FFu) + 1u;
         width = std::min<uint32_t>(width, fbw * 64u);
@@ -536,6 +556,7 @@ namespace ps2x::pgs
         State &s = state();
         std::lock_guard<std::mutex> lock(s.mutex);
         s.regs = regs;
+        g_regs.store(regs, std::memory_order_release);
     }
 
     static uint64_t g_evBytes[4] = {}; // LOCAL DEBUG (PS2X_PGS_EV): bytes per GIF path since the last scanout
@@ -601,29 +622,8 @@ namespace ps2x::pgs
         t.lastSize = size;
     }
 
-    void gifTransfer(uint32_t path, const uint8_t *data, uint32_t sizeBytes)
+    static void gifTransferLocked(State &s, uint32_t path, const uint8_t *data, uint32_t sizeBytes)
     {
-        if (ps2x::pcsx2gs::wanted())
-            return ps2x::pcsx2gs::gifTransfer(path, data, sizeBytes);
-        if (!data || sizeBytes < 16u || path > PathHost || !active())
-            return;
-        if (path == 1u) // PATH2 (VIF1 DIRECT)
-        {
-            // A DIRECT that continues a GIF IMAGE transfer comes with a tag the VIF1 interpreter made up for the CPU GS
-            // (marked in the unused REGS half). paraLLEl-GS keeps the transfer state itself and already has the game's
-            // tag: with ours it read the last qword of every texture as a GIF tag and lost its place in the stream.
-            uint64_t regsHalf = 0u;
-            std::memcpy(&regsHalf, data + 8u, sizeof(regsHalf));
-            if (regsHalf == 0x53594E5449474154ull)
-            {
-                data += 16u;
-                sizeBytes -= 16u;
-                if (sizeBytes < 16u)
-                    return;
-            }
-        }
-        State &s = state();
-        std::lock_guard<std::mutex> lock(s.mutex);
         if (!startLocked(s))
             return;
         g_evBytes[path & 3u] += sizeBytes;
@@ -642,24 +642,18 @@ namespace ps2x::pgs
         s.gs.gif_transfer(path, data, sizeBytes & ~15u);
     }
 
-    void vsync()
+    static void vsyncLocked(State &s, const Priv &priv)
     {
-        if (ps2x::pcsx2gs::wanted())
-            return ps2x::pcsx2gs::vsync();
-        if (!active())
-            return;
-        State &s = state();
-        std::lock_guard<std::mutex> lock(s.mutex);
-        if (!startLocked(s) || !s.regs)
+        if (!startLocked(s))
             return;
         s.gs.flush();
-        copyPrivilegedLocked(s);
+        copyPrivilegedLocked(s, &priv);
         static const bool s_ev = std::getenv("PS2X_PGS_EV") != nullptr;
         if (s_ev)
         {
             std::fprintf(stderr, "[pgs-ev] scanout tick=%llu dispfb=%llx pmode=%llx smode2=%llx bytes vu1=%llu path2=%llu gif=%llu host=%llu\n",
-                         (unsigned long long)s.regs->vsyncTick.load(), (unsigned long long)s.regs->dispfb2, (unsigned long long)s.regs->pmode,
-                         (unsigned long long)s.regs->smode2, (unsigned long long)g_evBytes[0], (unsigned long long)g_evBytes[1],
+                         (unsigned long long)priv.vsyncTick, (unsigned long long)priv.dispfb2, (unsigned long long)priv.pmode,
+                         (unsigned long long)priv.smode2, (unsigned long long)g_evBytes[0], (unsigned long long)g_evBytes[1],
                          (unsigned long long)g_evBytes[2], (unsigned long long)g_evBytes[3]);
             g_evBytes[0] = g_evBytes[1] = g_evBytes[2] = g_evBytes[3] = 0;
         }
@@ -682,7 +676,7 @@ namespace ps2x::pgs
         // finds the field order from the picture. paraLLEl-GS's own deinterlacer needs the
         // phase of each field, and a game running below 60 frames per second does not show
         // its fields in VSync order, so the picture bobs.
-        const bool field = (s.regs->smode2 & 3u) == 3u;
+        const bool field = (priv.smode2 & 3u) == 3u;
         info.skip_deinterlace = field;
         const ScanoutResult result = s.gs.vsync(info);
         static const bool s_trace = std::getenv("PS2X_PGS_TRACE") != nullptr;
@@ -692,22 +686,248 @@ namespace ps2x::pgs
             std::fprintf(stderr,
                          "[pgs] swap %u: pmode=%llx smode1=%llx smode2=%llx dispfb1=%llx display1=%llx dispfb2=%llx "
                          "display2=%llx -> image %ux%u internal %ux%u mode %ux%u\n",
-                         s_swaps, (unsigned long long)s.regs->pmode, (unsigned long long)s.regs->smode1,
-                         (unsigned long long)s.regs->smode2, (unsigned long long)s.regs->dispfb1,
-                         (unsigned long long)s.regs->display1, (unsigned long long)s.regs->dispfb2,
-                         (unsigned long long)s.regs->display2, result.image ? result.image->get_width() : 0u,
+                         s_swaps, (unsigned long long)priv.pmode, (unsigned long long)priv.smode1,
+                         (unsigned long long)priv.smode2, (unsigned long long)priv.dispfb1,
+                         (unsigned long long)priv.display1, (unsigned long long)priv.dispfb2,
+                         (unsigned long long)priv.display2, result.image ? result.image->get_width() : 0u,
                          result.image ? result.image->get_height() : 0u, result.internal_width, result.internal_height,
                          result.mode_width, result.mode_height);
         }
         if (result.image)
             readbackLocked(s, result, field);
         if (g_ps2PostfxDepthWanted.load(std::memory_order_relaxed))
-            readDepthLocked(s);
+            readDepthLocked(s, priv);
         // LOCAL DEBUG: PS2X_PGS_SYNC=1 waits for the GPU every frame (a software Vulkan driver falls behind and queues
         // work without bound otherwise).
         static const bool s_sync = std::getenv("PS2X_PGS_SYNC") != nullptr;
         if (s_sync)
             s.device.wait_idle();
+    }
+
+    // LOCAL PATCH: paraLLEl-GS on its own thread (PS2X_PGS_THREAD=0 turns it off). The threads that feed the GS (VIF1+VU1,
+    // GIF, the game's host writes, VSync markers) only copy each packet into one ordered queue; the GS thread replays it.
+    // A VSync carries the privileged registers as they were when it was queued. Reads of the GS (readVram, shutdown)
+    // wait for the queue to empty first. The producers wait when the GS thread is more than PS2X_PGS_THREAD_LAG VSyncs
+    // (default 2) or 64 MiB behind.
+    namespace
+    {
+        enum : uint32_t { RecGif = 1, RecVsync = 2 };
+        struct RecHeader
+        {
+            uint32_t kind, path, size, pad;
+        };
+        static_assert(sizeof(RecHeader) == 16, "records stay 16-byte aligned");
+
+        struct GsQueue
+        {
+            std::mutex mutex;
+            std::condition_variable work;  // the GS thread waits for records
+            std::condition_variable space; // producers wait for room, drain() for an empty queue
+            std::vector<uint8_t> pending;
+            std::vector<uint8_t> spare;
+            uint32_t queuedVsyncs = 0; // in pending and in the batch being replayed
+            bool busy = false;
+            bool sleeping = false; // the GS thread waits on work
+            uint32_t maxVsyncs = 2;
+            // Stats for the [pgs-thread] line.
+            uint64_t waitNs = 0, waits = 0, batches = 0, replayNs = 0, peakBytes = 0, vsyncs = 0;
+        };
+
+        GsQueue &gsQueue()
+        {
+            static GsQueue *q = new GsQueue; // never destroyed, like State
+            return *q;
+        }
+
+        uint64_t nowNs()
+        {
+            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                             std::chrono::steady_clock::now().time_since_epoch())
+                                             .count());
+        }
+
+        void gsThreadMain()
+        {
+            GsQueue &q = gsQueue();
+            State &s = state();
+            std::vector<uint8_t> batch;
+            for (;;)
+            {
+                {
+                    std::unique_lock<std::mutex> lock(q.mutex);
+                    q.sleeping = true;
+                    q.work.wait(lock, [&q]() { return !q.pending.empty(); });
+                    q.sleeping = false;
+                    batch.swap(q.pending);
+                    q.pending.swap(q.spare); // the spare keeps its capacity for the producers
+                    q.busy = true;
+                    ++q.batches;
+                }
+                q.space.notify_all();
+                const uint64_t t0 = nowNs();
+                size_t off = 0;
+                while (off + sizeof(RecHeader) <= batch.size())
+                {
+                    RecHeader h;
+                    std::memcpy(&h, batch.data() + off, sizeof(h));
+                    const uint8_t *payload = batch.data() + off + sizeof(h);
+                    off += sizeof(h) + ((h.size + 15u) & ~15u);
+                    if (h.kind == RecGif)
+                    {
+                        std::lock_guard<std::mutex> lock(s.mutex);
+                        gifTransferLocked(s, h.path, payload, h.size);
+                    }
+                    else if (h.kind == RecVsync)
+                    {
+                        Priv priv;
+                        std::memcpy(&priv, payload, sizeof(priv));
+                        {
+                            std::lock_guard<std::mutex> lock(s.mutex);
+                            vsyncLocked(s, priv);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(q.mutex);
+                            --q.queuedVsyncs;
+                        }
+                        q.space.notify_all();
+                    }
+                }
+                const uint64_t t1 = nowNs();
+                batch.clear();
+                {
+                    std::lock_guard<std::mutex> lock(q.mutex);
+                    if (q.spare.capacity() < batch.capacity())
+                        q.spare.swap(batch);
+                    q.busy = false;
+                    q.replayNs += t1 - t0;
+                }
+                q.space.notify_all();
+            }
+        }
+
+        bool threaded()
+        {
+            static const bool s_threaded = []()
+            {
+                const char *value = std::getenv("PS2X_PGS_THREAD");
+                if (value && value[0] == '0')
+                {
+                    std::fprintf(stderr, "[pgs] GS thread off (PS2X_PGS_THREAD=0)\n");
+                    return false;
+                }
+                if (const char *lag = std::getenv("PS2X_PGS_THREAD_LAG"))
+                    gsQueue().maxVsyncs = static_cast<uint32_t>(std::max(1, std::atoi(lag)));
+                std::thread(gsThreadMain).detach();
+                std::fprintf(stderr, "[pgs] GS thread on, up to %u VSyncs behind\n", gsQueue().maxVsyncs);
+                return true;
+            }();
+            return s_threaded;
+        }
+
+        void enqueue(uint32_t kind, uint32_t path, const void *data, uint32_t size)
+        {
+            constexpr size_t kMaxBytes = 64u * 1024u * 1024u;
+            constexpr size_t kWakeBytes = 64u * 1024u;
+            bool wake = false;
+            GsQueue &q = gsQueue();
+            const size_t bytes = sizeof(RecHeader) + ((size + 15u) & ~15u);
+            {
+                std::unique_lock<std::mutex> lock(q.mutex);
+                const auto full = [&q, kind, bytes]()
+                {
+                    if (kind == RecVsync && q.queuedVsyncs >= q.maxVsyncs)
+                        return true;
+                    return !q.pending.empty() && q.pending.size() + bytes > kMaxBytes;
+                };
+                if (full())
+                {
+                    const uint64_t t0 = nowNs();
+                    q.space.wait(lock, [&full]() { return !full(); });
+                    q.waitNs += nowNs() - t0;
+                    ++q.waits;
+                }
+                const size_t at = q.pending.size();
+                // The GS thread is woken for a VSync or once 64 KiB wait (a wake-up per packet cost the VIF1 thread ~6%).
+                q.pending.resize(at + bytes);
+                RecHeader h{kind, path, size, 0u};
+                std::memcpy(q.pending.data() + at, &h, sizeof(h));
+                std::memcpy(q.pending.data() + at + sizeof(h), data, size);
+                q.peakBytes = std::max<uint64_t>(q.peakBytes, q.pending.size());
+                wake = q.sleeping && (kind == RecVsync || q.pending.size() >= kWakeBytes);
+                if (kind == RecVsync)
+                {
+                    ++q.queuedVsyncs;
+                    if (++q.vsyncs % 600u == 0u)
+                    {
+                        std::fprintf(stderr, "[pgs-thread] last 600 vsyncs: replay %.1f ms/vsync, producers waited %.1f ms in all (%llu times), "
+                                             "%llu batches, peak %.2f MiB queued\n",
+                                     q.replayNs / 1e6 / 600.0, q.waitNs / 1e6, (unsigned long long)q.waits,
+                                     (unsigned long long)q.batches, q.peakBytes / (1024.0 * 1024.0));
+                        q.replayNs = q.waitNs = q.waits = q.batches = q.peakBytes = 0;
+                    }
+                }
+            }
+            if (wake)
+                q.work.notify_one();
+        }
+
+        // Waits until the GS thread replayed everything queued so far.
+        void drain()
+        {
+            if (!threaded())
+                return;
+            GsQueue &q = gsQueue();
+            std::unique_lock<std::mutex> lock(q.mutex);
+            if (q.sleeping && !q.pending.empty())
+                q.work.notify_one();
+            q.space.wait(lock, [&q]() { return q.pending.empty() && !q.busy; });
+        }
+    }
+
+    void gifTransfer(uint32_t path, const uint8_t *data, uint32_t sizeBytes)
+    {
+        if (ps2x::pcsx2gs::wanted())
+            return ps2x::pcsx2gs::gifTransfer(path, data, sizeBytes);
+        if (!data || sizeBytes < 16u || path > PathHost || !active())
+            return;
+        if (path == 1u) // PATH2 (VIF1 DIRECT)
+        {
+            // A DIRECT that continues a GIF IMAGE transfer comes with a tag the VIF1 interpreter made up for the CPU GS
+            // (marked in the unused REGS half). paraLLEl-GS keeps the transfer state itself and already has the game's
+            // tag: with ours it read the last qword of every texture as a GIF tag and lost its place in the stream.
+            uint64_t regsHalf = 0u;
+            std::memcpy(&regsHalf, data + 8u, sizeof(regsHalf));
+            if (regsHalf == 0x53594E5449474154ull)
+            {
+                data += 16u;
+                sizeBytes -= 16u;
+                if (sizeBytes < 16u)
+                    return;
+            }
+        }
+        sizeBytes &= ~15u;
+        if (threaded())
+            return enqueue(RecGif, path, data, sizeBytes);
+        State &s = state();
+        std::lock_guard<std::mutex> lock(s.mutex);
+        gifTransferLocked(s, path, data, sizeBytes);
+    }
+
+    void vsync()
+    {
+        if (ps2x::pcsx2gs::wanted())
+            return ps2x::pcsx2gs::vsync();
+        if (!active())
+            return;
+        const GSRegisters *regs = g_regs.load(std::memory_order_acquire);
+        if (!regs)
+            return;
+        const Priv priv = snapshot(*regs);
+        if (threaded())
+            return enqueue(RecVsync, 0u, &priv, sizeof(priv));
+        State &s = state();
+        std::lock_guard<std::mutex> lock(s.mutex);
+        vsyncLocked(s, priv);
     }
 
     void frameStats(uint64_t &produced, uint64_t &dropped, uint64_t &waiting)
@@ -739,6 +959,7 @@ namespace ps2x::pgs
             return ps2x::pcsx2gs::readVram(dst, sizeBytes);
         if (!dst || !active())
             return false;
+        drain();
         State &s = state();
         std::lock_guard<std::mutex> lock(s.mutex);
         if (!startLocked(s))
@@ -756,6 +977,8 @@ namespace ps2x::pgs
     {
         if (ps2x::pcsx2gs::wanted())
             return ps2x::pcsx2gs::shutdown();
+        if (active())
+            drain();
         State &s = state();
         std::lock_guard<std::mutex> lock(s.mutex);
         if (s.started)
