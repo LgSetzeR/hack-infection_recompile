@@ -42,6 +42,8 @@ namespace ps2x::hud
             uint32_t width = 0;
             int32_t x0 = INT32_MAX;   // screen X range, 12.4
             int32_t x1 = INT32_MIN;
+            int32_t y0 = INT32_MAX;   // screen Y range, 12.4 (for the trace)
+            int32_t y1 = INT32_MIN;
             uint32_t fbp = 0;
             uint32_t tbp = 0;
             bool tme = false;
@@ -57,6 +59,7 @@ namespace ps2x::hud
 
             void closeRun() { open = false; }
 
+            uint16_t lastY = 0;
             void vertex(uint32_t offset, uint16_t x, uint32_t z)
             {
                 const uint32_t ctx = (state.prmodeCont ? state.primCtxt : state.prmodeCtxt) ? 1u : 0u;
@@ -76,6 +79,8 @@ namespace ps2x::hud
                 const int32_t screenX = static_cast<int32_t>(x) - static_cast<int32_t>(state.ofx[ctx]);
                 run.x0 = std::min(run.x0, screenX);
                 run.x1 = std::max(run.x1, screenX);
+                run.y0 = std::min(run.y0, static_cast<int32_t>(lastY));
+                run.y1 = std::max(run.y1, static_cast<int32_t>(lastY));
                 if (z < g_rule.minZ)
                     run.hud = false;
                 vertices.push_back({offset, x, state.ofx[ctx]});
@@ -98,10 +103,12 @@ namespace ps2x::hud
                     break;
                 case 0x04:   // XYZF2
                 case 0x0C:   // XYZF3
+                    lastY = static_cast<uint16_t>(value >> 16);
                     vertex(offset, static_cast<uint16_t>(value), static_cast<uint32_t>((value >> 32) & 0xFFFFFFu));
                     break;
                 case 0x05:   // XYZ2
                 case 0x0D:   // XYZ3
+                    lastY = static_cast<uint16_t>(value >> 16);
                     vertex(offset, static_cast<uint16_t>(value), static_cast<uint32_t>(value >> 32));
                     break;
                 case 0x18:   // XYOFFSET_1
@@ -134,10 +141,12 @@ namespace ps2x::hud
                     break;
                 case 0x04:   // XYZF2
                 case 0x0C:   // XYZF3
+                    lastY = static_cast<uint16_t>(lo >> 32);
                     vertex(offset, static_cast<uint16_t>(lo), static_cast<uint32_t>((hi >> 4) & 0xFFFFFFu));
                     break;
                 case 0x05:   // XYZ2
                 case 0x0D:   // XYZ3
+                    lastY = static_cast<uint16_t>(lo >> 32);
                     vertex(offset, static_cast<uint16_t>(lo), static_cast<uint32_t>(hi));
                     break;
                 case 0x0E:   // A+D
@@ -248,6 +257,34 @@ namespace ps2x::hud
         uint64_t g_lastPanelTick = 0;
         bool g_seenPanel = false;
         constexpr uint64_t kPanelHoldTicks = 4;
+
+        // LOCAL PATCH: 2D screens (forceNarrow: title menus, desktop). PS2X_WIDESCREEN_2D picks how they fill 16:9:
+        // "ui" (default): shown wide, the background stretched and the UI kept in proportion (pieces left of the middle
+        // pinned to the left edge, the others to the right; everything centred while a panel is up); "pillarbox": 4:3
+        // between bars; "stretch": everything stretched.
+        enum class Screen2D
+        {
+            Ui,
+            Pillarbox,
+            Stretch,
+        };
+        Screen2D g_screen2d = Screen2D::Ui;
+        std::atomic<bool> g_forceNarrowFlag{false};
+        std::atomic<uint64_t> g_movieTick{0}; // vsync + 1 of the last movie frame decoded (0 = none)
+        std::atomic<uint64_t> g_swapTick{0};  // vsync of the last display swap
+        constexpr uint64_t kMovieTicks = 20;
+        bool movieRecent(uint64_t tick)
+        {
+            const uint64_t mark = g_movieTick.load(std::memory_order_relaxed);
+            return mark != 0 && tick + 1 - std::min(mark, tick + 1) <= kMovieTicks;
+        }
+        // A textured piece at least this wide (fraction of the frame) is background: it stretches with the picture
+        // (title: the rock bands and scan strips span the frame; the logo is 0.63 and the DATALOAD panel 0.76 wide).
+        constexpr float kBackgroundWidth = 0.8f;
+        // A piece of UI at least panelWidth wide whose middle is this close to the frame's middle is a panel (DATALOAD
+        // list): while one is up, all the UI is centred as one 4:3 block. A wide piece off to one side (the title
+        // logo) keeps the edges layout.
+        constexpr float kPanelCentreSlack = 0.08f;
     }
 
     void enable(float factor, const Rule &rule)
@@ -259,6 +296,11 @@ namespace ps2x::hud
         g_layout = (mode == "stretch" || mode == "off" || !(factor > 0.0f && factor < 1.0f)) ? Layout::Off
                    : mode == "edges"                                                         ? Layout::Edges
                                                                                              : Layout::Centre;
+        const char *v2d = std::getenv("PS2X_WIDESCREEN_2D");
+        const std::string mode2d = v2d ? v2d : "";
+        g_screen2d = mode2d == "pillarbox" ? Screen2D::Pillarbox : mode2d == "stretch" ? Screen2D::Stretch : Screen2D::Ui;
+        std::fprintf(stderr, "[hud] widescreen 2D screens: %s\n",
+                     g_screen2d == Screen2D::Ui ? "background stretched, UI in proportion" : mode2d.c_str());
         std::fprintf(stderr, "[hud] widescreen HUD: %s, x%.3f\n",
                      g_layout == Layout::Off ? "stretched" : g_layout == Layout::Edges ? "edges" : "centred", factor);
     }
@@ -268,10 +310,16 @@ namespace ps2x::hud
         return g_layout != Layout::Off;
     }
 
+    void noteMovieFrame(uint64_t tick)
+    {
+        g_movieTick.store(tick + 1, std::memory_order_relaxed);
+    }
+
     void noteSwap(uint32_t displayFbp, uint64_t tick)
     {
         if (g_layout == Layout::Off)
             return;
+        g_swapTick.store(tick, std::memory_order_relaxed);
         // LOCAL PATCH: also a scene drawn into this buffer at any time since the previous swap (a game running at
         // 15 fps or less takes more than kSceneTicks vsyncs per frame, and its 3D frames flickered to 4:3).
         static uint64_t s_prevSwapTick = 0;
@@ -285,17 +333,18 @@ namespace ps2x::hud
         g_sceneShown.store(scene, std::memory_order_relaxed);
     }
 
-    std::atomic<bool> g_forceNarrow{false};
-
     void forceNarrow(bool narrow)
     {
-        g_forceNarrow.store(narrow, std::memory_order_relaxed);
+        g_forceNarrowFlag.store(narrow, std::memory_order_relaxed);
     }
 
     bool pillarbox()
     {
-        return g_layout != Layout::Off &&
-               (g_forceNarrow.load(std::memory_order_relaxed) || !g_sceneShown.load(std::memory_order_relaxed));
+        if (g_layout == Layout::Off)
+            return false;
+        if (g_forceNarrowFlag.load(std::memory_order_relaxed))
+            return g_screen2d == Screen2D::Pillarbox || movieRecent(g_swapTick.load(std::memory_order_relaxed));
+        return !g_sceneShown.load(std::memory_order_relaxed);
     }
 
     const uint8_t *apply(uint8_t path, const uint8_t *data, uint32_t sizeBytes, const GsState &state,
@@ -303,12 +352,36 @@ namespace ps2x::hud
     {
         if (g_layout == Layout::Off || path > 7u)
             return data;
+        const bool screen2d = g_forceNarrowFlag.load(std::memory_order_relaxed) && g_screen2d != Screen2D::Pillarbox &&
+                              !movieRecent(state.tick);
+        if (screen2d && g_screen2d == Screen2D::Stretch)
+            return data;
         if ((g_rule.scenePathMask >> path) & 1u)
         {
             const bool ctx = state.prmodeCont ? state.primCtxt : state.prmodeCtxt;
             g_sceneTick[state.fbp[ctx ? 1 : 0] & 511u].store(state.tick + 1, std::memory_order_relaxed);
         }
-        if (!((g_rule.pathMask >> path) & 1u))
+        // PS2X_WIDESCREEN_HUD_TRACE=<first vsync>:<count>[,...]: the runs of each packet in those windows.
+        static const auto s_trace = []()
+        {
+            std::vector<std::pair<uint64_t, uint64_t>> windows;
+            const char *value = std::getenv("PS2X_WIDESCREEN_HUD_TRACE");
+            while (value && *value)
+            {
+                unsigned long long first = 0, count = 0;
+                if (std::sscanf(value, "%llu:%llu", &first, &count) == 2)
+                    windows.emplace_back(first, first + count);
+                value = std::strchr(value, ',');
+                if (value)
+                    ++value;
+            }
+            return windows;
+        }();
+        bool traced = false;
+        for (const auto &window : s_trace)
+            traced = traced || (state.tick >= window.first && state.tick < window.second);
+        const bool layoutPath = screen2d || ((g_rule.pathMask >> path) & 1u);
+        if (!layoutPath && !traced)
             return data;
         thread_local std::vector<Vertex> vertices;
         thread_local std::vector<Run> runs;
@@ -316,23 +389,17 @@ namespace ps2x::hud
         runs.clear();
         Walker walker{state, vertices, runs};
         walker.walk(data, sizeBytes);
-
-        // PS2X_WIDESCREEN_HUD_TRACE=<first vsync>:<count>[,...]: the runs of each packet in those windows.
-        static const auto s_trace = []()
+        // Runs that span the whole frame (a fade, a band behind the text) keep covering it.
+        const auto fullWidth = [](const Run &run)
         {
-            std::vector<std::pair<uint64_t, uint64_t>> windows;
-            const char *value = std::getenv("PS2X_WIDESCREEN_HUD_TRACE");
-            while (value && *value)
-            {
-                unsigned long long first = 0, count = 0;
-                if (std::sscanf(value, "%llu:%llu", &first, &count) == 2)
-                    windows.emplace_back(first, first + count);
-                value = std::strchr(value, ',');
-                if (value)
-                    ++value;
-            }
-            return windows;
-        }();
+            const int32_t width16 = static_cast<int32_t>(run.width) * 16;
+            return run.x0 <= 4 * 16 && run.x1 >= width16 - 4 * 16;
+        };
+        if (screen2d) // a 2D screen: every piece narrower than the background is UI, kept in proportion
+            for (Run &run : runs)
+                run.hud = !(fullWidth(run) || (run.tme && run.width &&
+                                               run.x1 - run.x0 >= static_cast<int32_t>(kBackgroundWidth * static_cast<float>(run.width) * 16.0f)));
+
         for (const auto &window : s_trace)
         {
             if (state.tick < window.first || state.tick >= window.second || runs.empty())
@@ -340,19 +407,31 @@ namespace ps2x::hud
             std::fprintf(stderr, "[hud] t=%llu path=%u size=%u runs=%zu:", static_cast<unsigned long long>(state.tick),
                          static_cast<uint32_t>(path), sizeBytes, runs.size());
             for (const Run &run : runs)
-                std::fprintf(stderr, " %c%u[%.0f..%.0f f%u t%d]", run.hud ? 'H' : '-', run.count, run.x0 / 16.0f,
-                             run.x1 / 16.0f, run.fbp, run.tme ? static_cast<int>(run.tbp) : -1);
+                std::fprintf(stderr, " %c%u[%.0f..%.0f y%.0f..%.0f f%u t%d w%u]", run.hud ? 'H' : '-', run.count, run.x0 / 16.0f,
+                             run.x1 / 16.0f, run.y0 / 16.0f, run.y1 / 16.0f, run.fbp, run.tme ? static_cast<int>(run.tbp) : -1, run.width);
             std::fprintf(stderr, "\n");
         }
+        if (!layoutPath)
+            return data; // traced only
 
-        // Runs that span the whole frame (a fade, a band behind the text) keep covering it.
-        const auto fullWidth = [](const Run &run)
+        if (screen2d)
         {
-            const int32_t width16 = static_cast<int32_t>(run.width) * 16;
-            return run.x0 <= 4 * 16 && run.x1 >= width16 - 4 * 16;
-        };
-        bool centreAll = g_layout == Layout::Centre;
-        if (!centreAll)
+            for (const Run &run : runs)
+            {
+                const float w16 = static_cast<float>(run.width) * 16.0f;
+                const float middle = 0.5f * static_cast<float>(run.x0 + run.x1);
+                if (run.hud && run.width && run.x1 - run.x0 >= static_cast<int32_t>(g_rule.panelWidth * w16) &&
+                    std::fabs(middle - 0.5f * w16) <= kPanelCentreSlack * w16)
+                {
+                    g_lastPanelTick = state.tick;
+                    g_seenPanel = true;
+                }
+            }
+        }
+        bool centreAll = !screen2d && g_layout == Layout::Centre;
+        if (screen2d)
+            centreAll = g_seenPanel && state.tick - g_lastPanelTick <= kPanelHoldTicks;
+        else if (!centreAll)
         {
             for (const Run &run : runs)
                 if (run.hud && run.width && !fullWidth(run) && sceneRecent(run.fbp, state.tick) &&
@@ -367,7 +446,7 @@ namespace ps2x::hud
         bool copied = false;
         for (const Run &run : runs)
         {
-            if (!run.hud || run.count == 0u || run.width == 0u || fullWidth(run) || !sceneRecent(run.fbp, state.tick))
+            if (!run.hud || run.count == 0u || run.width == 0u || fullWidth(run) || (!screen2d && !sceneRecent(run.fbp, state.tick)))
                 continue;
             if (!copied)
             {

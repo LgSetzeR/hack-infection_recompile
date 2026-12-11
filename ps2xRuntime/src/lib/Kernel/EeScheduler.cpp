@@ -550,10 +550,12 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
         if (cycles == 0u)
         {
             // Nothing charged yet: still honour a pending event so interrupts are not delayed.
-            return m_checkpointPending.load(std::memory_order_acquire) || m_stopRequested.load(std::memory_order_acquire);
+            return m_checkpointHold <= 0 && (m_checkpointPending.load(std::memory_order_acquire) || m_stopRequested.load(std::memory_order_acquire));
         }
     }
     accountCycles(cycles);
+    if (m_checkpointHold > 0)
+        return false;
     if (m_hostSyncCountdown-- == 0u)
     {
         m_hostSyncCountdown = kHostSyncCheckpointInterval;

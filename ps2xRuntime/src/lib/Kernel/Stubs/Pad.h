@@ -7,6 +7,7 @@
 
 namespace ps2_stubs
 {
+    void padSampleHostInput(); // LOCAL PATCH: latch host input between game reads (window loop, every host frame)
     void PadSyncCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void scePadEnd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void scePadEnterPressMode(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);

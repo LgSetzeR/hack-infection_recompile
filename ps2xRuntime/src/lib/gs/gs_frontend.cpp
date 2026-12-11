@@ -18,6 +18,88 @@
 #include <sstream>
 #include "runtime/ps2_settings.h"
 
+// LOCAL DEBUG: PS2X_TEX_DUMP=<dir> saves each distinct texture a draw selects (TEX0) as a TGA, decoded with its palette
+// from graphics memory. PS2X_TEX_DUMP_FROM=<vsync> starts later (e.g. once in the field), PS2X_TEX_DUMP_MAX caps the count.
+// Handles PSMT8 / PSMT4 with a 32-bit palette (CSM1) and PSMCT32 / PSMCT24: enough for test images (HD upscaling).
+#include "runtime/gs/ps2_gs_psmct32.h"
+#include "runtime/gs/ps2_gs_psmt4.h"
+#include "runtime/gs/ps2_gs_psmt8.h"
+#include <set>
+namespace
+{
+    bool texDumpWanted(const GSTex0Reg &t, uint64_t tick)
+    {
+        static const char *s_dir = std::getenv("PS2X_TEX_DUMP");
+        static const uint64_t s_from = std::getenv("PS2X_TEX_DUMP_FROM") ? std::strtoull(std::getenv("PS2X_TEX_DUMP_FROM"), nullptr, 10) : 0u;
+        static const size_t s_max = std::getenv("PS2X_TEX_DUMP_MAX") ? std::strtoul(std::getenv("PS2X_TEX_DUMP_MAX"), nullptr, 10) : 200u;
+        static std::set<uint64_t> s_seen;
+        if (!s_dir || tick < s_from || s_seen.size() >= s_max)
+            return false;
+        if (t.psm != 0x13u && t.psm != 0x14u && t.psm != 0x00u && t.psm != 0x01u)
+            return false;
+        if ((t.psm == 0x13u || t.psm == 0x14u) && t.cpsm != 0u)
+            return false;
+        if (t.tw < 3u || t.th < 3u || t.tw > 10u || t.th > 10u)
+            return false;
+        const uint64_t key = uint64_t(t.tbp0) | (uint64_t(t.psm) << 14) | (uint64_t(t.cbp) << 20) | (uint64_t(t.tw) << 34) |
+                             (uint64_t(t.th) << 38) | (uint64_t(t.tbw) << 42);
+        return s_seen.insert(key).second;
+    }
+
+    void texDumpWrite(const uint8_t *vram, uint32_t vramSize, const GSTex0Reg &t)
+    {
+        static const char *s_dir = std::getenv("PS2X_TEX_DUMP");
+        static unsigned s_n = 0;
+        const uint32_t w = 1u << t.tw, h = 1u << t.th, tbw = t.tbw ? t.tbw : 1u;
+        auto rd32 = [&](uint32_t byteAddr) { uint32_t v = 0; if (byteAddr + 4u <= vramSize) std::memcpy(&v, vram + byteAddr, 4); return v; };
+        uint32_t clut[256] = {};
+        if (t.psm == 0x13u)
+            for (uint32_t i = 0; i < 256u; ++i)
+            {
+                const uint32_t j = (i & 0xE7u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1); // CSM1 order
+                clut[i] = rd32(GSPSMCT32::addrPSMCT32(t.cbp, 1u, j & 15u, j >> 4));
+            }
+        else if (t.psm == 0x14u)
+            for (uint32_t i = 0; i < 16u; ++i)
+                clut[i] = rd32(GSPSMCT32::addrPSMCT32(t.cbp, 1u, i & 7u, i >> 3));
+        std::vector<uint8_t> px(size_t(w) * h * 4u);
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x)
+            {
+                uint32_t c = 0;
+                switch (t.psm)
+                {
+                case 0x13u: { const uint32_t a = GSPSMT8::addrPSMT8(t.tbp0, tbw, x, y); c = clut[a < vramSize ? vram[a] : 0u]; break; }
+                case 0x14u:
+                {
+                    const uint32_t n = GSPSMT4::addrPSMT4(t.tbp0, tbw, x, y);
+                    const uint8_t b = (n >> 1) < vramSize ? vram[n >> 1] : 0u;
+                    c = clut[(n & 1u) ? (b >> 4) : (b & 15u)];
+                    break;
+                }
+                case 0x01u: c = rd32(GSPSMCT32::addrPSMCT32(t.tbp0, tbw, x, y)) | 0x80000000u; break;
+                default: c = rd32(GSPSMCT32::addrPSMCT32(t.tbp0, tbw, x, y)); break;
+                }
+                uint32_t a = t.tcc ? std::min<uint32_t>(((c >> 24) & 0xFFu) * 2u, 255u) : 255u;
+                uint8_t *o = &px[(size_t(y) * w + x) * 4u];
+                o[0] = uint8_t(c >> 16); o[1] = uint8_t(c >> 8); o[2] = uint8_t(c); o[3] = uint8_t(a); // TGA: B G R A
+            }
+        char path[512];
+        std::snprintf(path, sizeof(path), "%s/tex%04u_tbp%u_psm%x_%ux%u.tga", s_dir, s_n++, t.tbp0, t.psm, w, h);
+        std::fprintf(stderr, "[texdump] %s tbp=%u psm=%x cbp=%u size=%ux%u\n", path, t.tbp0, t.psm, t.cbp, w, h);
+        if (FILE *f = std::fopen(path, "wb"))
+        {
+            uint8_t hdr[18] = {};
+            hdr[2] = 2; // uncompressed true colour
+            hdr[12] = uint8_t(w); hdr[13] = uint8_t(w >> 8); hdr[14] = uint8_t(h); hdr[15] = uint8_t(h >> 8);
+            hdr[16] = 32; hdr[17] = 0x28; // 8 alpha bits, top-left origin
+            std::fwrite(hdr, 1, 18, f);
+            std::fwrite(px.data(), 1, px.size(), f);
+            std::fclose(f);
+        }
+    }
+}
+
 // LOCAL PATCH: armed by the F9 hotkey (ps2_runtime.cpp): the draw trace runs for the next 3 VSyncs.
 std::atomic<long long> g_ps2CaptureTraceTick{-1};
 extern std::atomic<bool> g_ps2Vu1RecordArmed; // ps2_vu1_core.cpp (LOCAL DEBUG)
@@ -1730,6 +1812,13 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         t.csa = static_cast<uint8_t>((value >> 56) & 0x1F);
         t.cld = static_cast<uint8_t>((value >> 61) & 0x7);
         m_backend->LoadClut(t, m_texclut);
+        if (texDumpWanted(t, m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_relaxed) : 0u)) // LOCAL DEBUG
+        {
+            m_backend->Flush();
+            m_backend->Sync(GSSyncReason::DebugReadback);
+            ps2x::pgs::readVram(m_localMemoryStorage, m_localMemorySize);
+            texDumpWrite(m_localMemoryStorage, m_localMemorySize, t);
+        }
         break;
     }
     case GS_REG_CLAMP_1:

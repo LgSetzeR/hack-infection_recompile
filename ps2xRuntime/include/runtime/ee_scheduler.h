@@ -279,6 +279,9 @@ public:
     void requestStop();
     void postEvent(EeEvent event);
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
+    // LOCAL PATCH: while held, checkpoints still charge cycles but never yield, so a host hook can run a short guest
+    // function to its return (pending events are honoured at the first checkpoint after the hold).
+    void holdCheckpoints(bool hold) noexcept { m_checkpointHold += hold ? 1 : -1; }
     void accountCycles(uint32_t cycles) noexcept;
     void syncCyclesToHostTime() noexcept;
     void advanceEeClock(uint32_t cycles) noexcept;
@@ -446,6 +449,7 @@ private:
     std::atomic<bool> m_guestExecuting{false};
     std::atomic<bool> m_stopRequested{false};
     std::atomic<bool> m_checkpointPending{false};
+    int m_checkpointHold = 0;
     uint32_t m_debugPublishCountdown = 0u;
 
     mutable std::mutex m_eventMutex;

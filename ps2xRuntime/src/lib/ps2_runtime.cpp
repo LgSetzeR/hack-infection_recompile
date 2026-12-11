@@ -125,6 +125,7 @@ void ps2ReportWatchedWrite(uint32_t guestAddr, uint32_t size, uint64_t valueLo, 
 namespace ps2_stubs
 {
     void resetSifState();
+    void padSampleHostInput();
 }
 
 #define ELF_MAGIC 0x464C457F // "\x7FELF" in little endian
@@ -4678,6 +4679,14 @@ void PS2Runtime::run()
         const bool wide = (presentation.aspect == "16:9" || presentation.aspect == "21:9" || presentation.aspect == "32:9" ||
                            presentation.aspect == "auto") &&
                           !ps2x::hud::pillarbox();
+        {
+            // LOCAL PATCH: PS2X_WIDESCREEN_LOG=1 prints each change between the wide and the 4:3 picture.
+            static const bool s_log = std::getenv("PS2X_WIDESCREEN_LOG") != nullptr;
+            static int s_wide = -1;
+            if (s_log && s_wide != static_cast<int>(wide))
+                std::fprintf(stderr, "[widescreen] picture %s\n", wide ? "wide" : "4:3");
+            s_wide = static_cast<int>(wide);
+        }
         extern double ps2xWidescreenShape();
         const float shape = !wide && presentation.aspect != "stretch" ? 4.0f / 3.0f
                             : wide                                    ? static_cast<float>(ps2xWidescreenShape())
@@ -4702,6 +4711,7 @@ void PS2Runtime::run()
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
         EndDrawing();
+        ps2_stubs::padSampleHostInput(); // LOCAL PATCH: quick taps between the game's pad reads
         PollMarkHotkey(m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0u);
         // LOCAL PATCH: Alt+Enter or F11 switches between the chosen full-screen mode (fullscreen / borderless) and a normal,
         // resizable window, at any time (presentation.apply does the switch next frame). In a window the usual minimise /

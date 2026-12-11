@@ -100,6 +100,13 @@ namespace ps2_stubs
             uint32_t lastReadDataAddr = 0u;
         };
 
+        // LOCAL PATCH: host input latched between game reads. With the 60 fps hybrid the game reads the pad 30 times a
+        // second, so a quick tap (down and up between two reads) was never seen. The window samples the keyboard and
+        // gamepad every host frame (padSampleHostInput) and the next game read also reports what was pressed meanwhile.
+        std::atomic<uint32_t> g_padLatchButtons{0u}; // active-high
+        std::atomic<uint32_t> g_padLatchStick{0u};   // bit 31 = valid, lx | ly << 8
+        std::atomic<bool> g_padLatchAnalog{false};
+
         std::mutex g_padOverrideMutex;
         std::mutex g_padStateMutex;
         bool g_padOverrideEnabled = false;
@@ -564,6 +571,14 @@ namespace ps2_stubs
                     // so it plays the same whatever window has the focus.
                     applyGamepadState(state);
                     applyKeyboardState(state, portState.analogMode);
+                    g_padLatchAnalog.store(portState.analogMode, std::memory_order_relaxed);
+                    state.buttons = static_cast<uint16_t>(state.buttons & ~g_padLatchButtons.exchange(0u));
+                    const uint32_t stick = g_padLatchStick.exchange(0u);
+                    if ((stick >> 31) != 0u && state.lx == kPadAnalogCenter && state.ly == kPadAnalogCenter)
+                    {
+                        state.lx = static_cast<uint8_t>(stick & 0xFFu);
+                        state.ly = static_cast<uint8_t>((stick >> 8) & 0xFFu);
+                    }
                 }
                 applyPadScript(state, port, runtime);
             }
@@ -586,6 +601,21 @@ namespace ps2_stubs
 
             return true;
         }
+    }
+
+    // Called by the window after each host frame (see g_padLatchButtons).
+    void padSampleHostInput()
+    {
+        if (!padScript().empty())
+            return;
+        PadInputState state;
+        applyGamepadState(state);
+        applyKeyboardState(state, g_padLatchAnalog.load(std::memory_order_relaxed));
+        const uint32_t pressed = static_cast<uint32_t>(~state.buttons) & 0xFFFFu;
+        if (pressed != 0u)
+            g_padLatchButtons.fetch_or(pressed);
+        if (state.lx != kPadAnalogCenter || state.ly != kPadAnalogCenter)
+            g_padLatchStick.store(0x80000000u | state.lx | (uint32_t(state.ly) << 8));
     }
 
     void PadSyncCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

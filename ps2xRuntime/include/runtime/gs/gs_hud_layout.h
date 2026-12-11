@@ -50,8 +50,11 @@ namespace ps2x::hud
     void noteSwap(uint32_t displayFbp, uint64_t tick);
     // True while the frame shown is a 2D screen: the presenter shows it at 4:3 with bars.
     bool pillarbox();
-    // LOCAL PATCH: while set, every frame is shown 4:3 between bars (a game's 2D screen that also draws some 3D).
+    // LOCAL PATCH: while set, the game shows a 2D screen (that may also draw some 3D): laid out as PS2X_WIDESCREEN_2D
+    // says (default: shown wide, background stretched, UI kept in proportion; "pillarbox": 4:3 between bars; "stretch").
     void forceNarrow(bool narrow);
+    // LOCAL PATCH: a movie frame was decoded at this vsync: movies stay 4:3 between bars.
+    void noteMovieFrame(uint64_t tick);
 
     // Returns data itself, or `scratch` holding a copy with the HUD squeezed.
     const uint8_t *apply(uint8_t path, const uint8_t *data, uint32_t sizeBytes, const GsState &state,
