@@ -294,6 +294,7 @@ namespace
         }
         g_current = kind;
         ps2x::hud::forceNarrow(kind == 3 || kind == 2); // widescreen: the desktop and the title menus are 2D screens (ps2x::hud)
+        ps2x::hud::desktopLayout(kind == 3);
         std::fprintf(stderr, "[dothack] overlay %s (kind %d) active\n", name, kind);
     }
 

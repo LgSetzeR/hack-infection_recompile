@@ -36,6 +36,7 @@ namespace ps2x::hud
         bool primTme = false;
         bool prmodeTme = false;
         uint16_t ofx[2] = {0, 0};      // XYOFFSET OFX, 12.4
+        uint16_t ofy[2] = {0, 0};      // XYOFFSET OFY, 12.4
         uint32_t fbp[2] = {0, 0};      // FRAME FBP
         uint32_t tbp[2] = {0, 0};      // TEX0 TBP0
         uint32_t width[2] = {640, 640}; // FRAME FBW * 64
@@ -53,6 +54,9 @@ namespace ps2x::hud
     // LOCAL PATCH: while set, the game shows a 2D screen (that may also draw some 3D): laid out as PS2X_WIDESCREEN_2D
     // says (default: shown wide, background stretched, UI kept in proportion; "pillarbox": 4:3 between bars; "stretch").
     void forceNarrow(bool narrow);
+    // LOCAL PATCH: the 2D screen is .hack's desktop: its left column, page title and taskbar go to the left edge and
+    // everything else (the windows and what they hold) stays one 4:3 block in the middle.
+    void desktopLayout(bool desktop);
     // LOCAL PATCH: a movie frame was decoded at this vsync: movies stay 4:3 between bars.
     void noteMovieFrame(uint64_t tick);
 

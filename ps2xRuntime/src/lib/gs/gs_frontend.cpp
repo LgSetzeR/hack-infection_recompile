@@ -1126,6 +1126,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
         for (uint32_t i = 0; i < 2u; ++i)
         {
             hudState.ofx[i] = m_ctx[i].xyoffset.ofx;
+            hudState.ofy[i] = m_ctx[i].xyoffset.ofy;
             hudState.width[i] = m_ctx[i].frame.fbw * 64u;
             hudState.fbp[i] = m_ctx[i].frame.fbp;
             hudState.tbp[i] = m_ctx[i].tex0.tbp0;

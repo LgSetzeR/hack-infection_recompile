@@ -77,10 +77,11 @@ namespace ps2x::hud
                 }
                 Run &run = runs.back();
                 const int32_t screenX = static_cast<int32_t>(x) - static_cast<int32_t>(state.ofx[ctx]);
+                const int32_t screenY = static_cast<int32_t>(lastY) - static_cast<int32_t>(state.ofy[ctx]);
                 run.x0 = std::min(run.x0, screenX);
                 run.x1 = std::max(run.x1, screenX);
-                run.y0 = std::min(run.y0, static_cast<int32_t>(lastY));
-                run.y1 = std::max(run.y1, static_cast<int32_t>(lastY));
+                run.y0 = std::min(run.y0, screenY);
+                run.y1 = std::max(run.y1, screenY);
                 if (z < g_rule.minZ)
                     run.hud = false;
                 vertices.push_back({offset, x, state.ofx[ctx]});
@@ -114,6 +115,7 @@ namespace ps2x::hud
                 case 0x18:   // XYOFFSET_1
                 case 0x19:   // XYOFFSET_2
                     state.ofx[address - 0x18u] = static_cast<uint16_t>(value);
+                    state.ofy[address - 0x18u] = static_cast<uint16_t>(value >> 32);
                     break;
                 case 0x1A:   // PRMODECONT
                     state.prmodeCont = (value & 1u) != 0;
@@ -270,6 +272,12 @@ namespace ps2x::hud
         };
         Screen2D g_screen2d = Screen2D::Ui;
         std::atomic<bool> g_forceNarrowFlag{false};
+        std::atomic<bool> g_desktopFlag{false};
+        // The desktop (frame 512 x 448): its left column of icons ends at x 67, the page title sits above y 64 and the
+        // taskbar below y 425. Those pieces go to the left edge; the rest is centred.
+        constexpr float kDesktopColumnRight = 72.0f / 512.0f;
+        constexpr int32_t kDesktopHeaderBottom = 64 * 16;
+        constexpr int32_t kDesktopFooterTop = 425 * 16;
         std::atomic<uint64_t> g_movieTick{0}; // vsync + 1 of the last movie frame decoded (0 = none)
         std::atomic<uint64_t> g_swapTick{0};  // vsync of the last display swap
         constexpr uint64_t kMovieTicks = 20;
@@ -336,6 +344,11 @@ namespace ps2x::hud
     void forceNarrow(bool narrow)
     {
         g_forceNarrowFlag.store(narrow, std::memory_order_relaxed);
+    }
+
+    void desktopLayout(bool desktop)
+    {
+        g_desktopFlag.store(desktop, std::memory_order_relaxed);
     }
 
     bool pillarbox()
@@ -429,6 +442,7 @@ namespace ps2x::hud
             }
         }
         bool centreAll = !screen2d && g_layout == Layout::Centre;
+        const bool desktop = screen2d && g_desktopFlag.load(std::memory_order_relaxed);
         if (screen2d)
             centreAll = g_seenPanel && state.tick - g_lastPanelTick <= kPanelHoldTicks;
         else if (!centreAll)
@@ -456,7 +470,17 @@ namespace ps2x::hud
             const float w = static_cast<float>(run.width);
             // A piece of HUD moves whole to its side of the screen.
             const float centre = (static_cast<float>(run.x0) + static_cast<float>(run.x1)) / 32.0f;
-            const Anchor anchor = centreAll ? Anchor::Centre : centre < g_rule.edgeSplit * w ? Anchor::Left : Anchor::Right;
+            Anchor anchor = centreAll ? Anchor::Centre : centre < g_rule.edgeSplit * w ? Anchor::Left : Anchor::Right;
+            if (desktop) // fixed: the column, the title and the taskbar left, the rest centred (no panel guessing)
+            {
+                const bool leftHalf = centre < 0.5f * w;
+                // A piece that starts in the column and stays in the left third (an icon, its NEW badge, the cursor).
+                const bool column = static_cast<float>(run.x0) <= kDesktopColumnRight * w * 16.0f &&
+                                    static_cast<float>(run.x1) <= 0.3f * w * 16.0f;
+                const bool title = leftHalf && run.y1 <= kDesktopHeaderBottom;
+                const bool taskbar = leftHalf && run.y0 >= kDesktopFooterTop;
+                anchor = (column || title || taskbar) ? Anchor::Left : Anchor::Centre;
+            }
             for (uint32_t i = 0; i < run.count; ++i)
             {
                 const Vertex &v = vertices[run.first + i];
