@@ -34,6 +34,7 @@ extern std::atomic<bool> g_ps2Vu1RecordArmed; // ps2_vu1_core.cpp (LOCAL DEBUG)
 void ps2xDothackVu0SelfTest(uint8_t *rdram, PS2Runtime *runtime); // dothack_vu0test.cpp (LOCAL DEBUG)
 void ps2xDothackVu0LiveCompare(PS2Runtime &runtime);
 void ps2xDothackVu0StubSelect(PS2Runtime &runtime);
+void ps2xDothackTextInstall(PS2Runtime &runtime); // dothack_text.cpp (LOCAL PATCH: HD text)
 #include "runtime/gs/gs_hud_layout.h"
 
 float ps2xWidescreenFactor(); // ps2_runtime.cpp
@@ -1946,6 +1947,7 @@ namespace
         g_originalWakeupThread = runtime.lookupFunction(kWakeupThread);
         runtime.replaceFunction(kWakeupThread, &hookWakeupThread);
         runtime.replaceFunction(kMwBload, &hookMwBload);
+        ps2xDothackTextInstall(runtime);
         g_origInitializeCppRts = runtime.lookupFunction(kInitializeCppRts);
         if (g_origInitializeCppRts)
             runtime.replaceFunction(kInitializeCppRts, &hookInitializeCppRts);

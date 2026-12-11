@@ -1,17 +1,57 @@
 diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
-index ea00016..0b461c3 100644
+index ea00016..fadbe9b 100644
 --- a/gs/gs_interface.cpp
 +++ b/gs/gs_interface.cpp
-@@ -1706,7 +1706,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -5,10 +5,14 @@
+ 
+ #include "page_tracker.hpp"
+ #include "gs_interface.hpp"
++#include "hd_dynamic.hpp" // LOCAL PATCH (ps2recomp)
++static constexpr int TexInfoHdImage = 0x40000000; // LOCAL PATCH (ps2recomp): TexInfo::flags, CPU side only
+ #include "gs_util.hpp"
+ #include "shaders/swizzle_utils.h"
+ #include "muglm/muglm_impl.hpp"
+ #include "gs_registers_debug.hpp"
++#include <unordered_set> // LOCAL PATCH (ps2recomp): HD texture replacement log
++#include <cstdlib>
+ 
+ namespace ParallelGS
+ {
+@@ -602,6 +606,14 @@ void GSInterface::handle_clut_upload(uint32_t ctx_index)
+ 		flush_pending_transfer(true);
+ 	}
+ 
++	// LOCAL PATCH (ps2recomp): HD texture replacement. The palette the next textures use (TEX0 in the texture
++	// descriptor has no CBP: palettes live in banks), from the upload that put it at CBP.
++	{
++		auto it = hd_upload_hashes.find(uint32_t(desc.CBP));
++		hd_current_clut = it != hd_upload_hashes.end() ? (it->second ^ (uint64_t(desc.CSA) * 0x2545f4914f6cdd1dull)) : 0;
++		hd_current_cbp = uint32_t(desc.CBP);
++	}
++
+ 	PageRectCLUT page = {};
+ 	uint32_t palette_width, palette_height;
+ 
+@@ -1706,7 +1718,17 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  		{
  			TRACE("CACHE IMAGE", desc);
  			desc.hash = hasher.get();
 -			image = renderer.create_cached_texture(desc);
++			desc.hd_key = hd_texture_key(desc); // LOCAL PATCH (ps2recomp): HD texture replacement
++			desc.hd_upload = hd_texture_upload(desc);
++			if (desc.hd_key && getenv("PS2X_HD_LOG"))
++			{
++				static std::unordered_set<uint64_t> hd_logged;
++				if (hd_logged.insert(desc.hd_key).second)
++					fprintf(stderr, "[hd] texture %016llx upload %016llx tbp=%u psm=%x cbp=%u size=%ux%u\n", (unsigned long long)desc.hd_key, (unsigned long long)desc.hd_upload,
++					        uint32_t(desc.tex0.desc.TBP0), uint32_t(desc.tex0.desc.PSM), is_palette_format(uint32_t(desc.tex0.desc.PSM)) ? hd_current_cbp : 0u,
++					        1u << uint32_t(desc.tex0.desc.TW), 1u << uint32_t(desc.tex0.desc.TH));
++			}
 +			image = renderer.create_cached_texture(desc, long_term_cache_texture);
  
  			// Long-term references can persist across render passes, and intended for normal resource textures.
  			// They will generally be invalidated when it's overwritten by a copy or FB write.
-@@ -1761,14 +1761,20 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1761,14 +1783,20 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  
  		TextureInfo info = {};
  		info.view = &image->get_view();
@@ -35,7 +75,7 @@ index ea00016..0b461c3 100644
  		}
  		else if (uint32_t(desc.clamp.desc.WMS) == CLAMPBits::REGION_CLAMP)
  		{
-@@ -1779,7 +1785,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1779,7 +1807,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  		if (uint32_t(desc.clamp.desc.WMT) == CLAMPBits::CLAMP)
  		{
  			info.info.region.y = 0.0f;
@@ -44,7 +84,88 @@ index ea00016..0b461c3 100644
  		}
  		else if (uint32_t(desc.clamp.desc.WMT) == CLAMPBits::REGION_CLAMP)
  		{
-@@ -4264,6 +4270,37 @@ const void *GSInterface::map_vram_read(size_t offset, size_t size)
+@@ -1792,6 +1820,9 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 
+ 		info.info.arrayed = int(desc.samples > 1);
+ 		info.info.flags = long_term_cache_texture ? TEX_INFO_LONG_TERM_REFERENCE : 0;
++		// LOCAL PATCH (ps2recomp): an HD image (create_cached_texture) holds more detail than one texel per pixel.
++		if (renderer.is_hd_image(image.get()))
++			info.info.flags |= TexInfoHdImage;
+ 		if (info.info.arrayed)
+ 			render_pass.tex_infos_has_super_samples = true;
+ 
+@@ -2697,8 +2728,16 @@ void GSInterface::drawing_kick_append()
+ 	{
+ 		prim_attr.state |= 1u << STATE_BIT_PARALLELOGRAM;
+ 		prim_attr.state |= 1u << STATE_BIT_SPRITE;
+-		prim_attr.state |= 1u << STATE_BIT_SNAP_RASTER;
+-		prim_attr.state |= 1u << STATE_BIT_SNAP_ATTRIBUTE;
++		// LOCAL PATCH (ps2recomp): a sprite showing an HD image is drawn per sample, like a triangle; snapped to
++		// whole pixels it would show the HD image at the game's resolution.
++		const uint32_t tex_index = (prim_attr.tex >> TEX_TEXTURE_INDEX_OFFSET) & ((1u << TEX_TEXTURE_INDEX_BITS) - 1u);
++		const bool hd_sprite = prim.desc.TME && tex_index < render_pass.tex_infos.size() &&
++		                       (render_pass.tex_infos[tex_index].info.flags & TexInfoHdImage) != 0;
++		if (!hd_sprite)
++		{
++			prim_attr.state |= 1u << STATE_BIT_SNAP_RASTER;
++			prim_attr.state |= 1u << STATE_BIT_SNAP_ATTRIBUTE;
++		}
+ 		prim_attr.state &= ~(1u << STATE_BIT_MULTISAMPLE);
+ 	}
+ 	else if (is_line)
+@@ -2986,6 +3025,42 @@ void GSInterface::check_pending_transfer()
+ 	}
+ }
+ 
++// LOCAL PATCH (ps2recomp): HD texture replacement. A complete host->VRAM upload is hashed (FNV-1a over its bytes) and
++// remembered under its start block; whatever it overwrote is forgotten. Only uploads that start at the block's corner
++// are kept, which is how the game sends its textures and palettes.
++void GSInterface::hd_note_upload()
++{
++	const uint32_t dbp = transfer_state.copy.bitbltbuf.desc.DBP;
++	const size_t bytes = size_t(transfer_state.required_qwords) * sizeof(uint64_t);
++	const uint32_t blocks = uint32_t((bytes + PGS_BLOCK_ALIGNMENT_BYTES - 1) / PGS_BLOCK_ALIGNMENT_BYTES);
++	hd_upload_hashes.erase(hd_upload_hashes.lower_bound(dbp), hd_upload_hashes.lower_bound(dbp + std::max<uint32_t>(blocks, 1u)));
++	if (transfer_state.copy.trxpos.desc.DSAX != 0 || transfer_state.copy.trxpos.desc.DSAY != 0 || bytes == 0)
++		return;
++	hd_upload_hashes[dbp] = hd_upload_hash(transfer_state.host_to_local_payload.data(), bytes,
++	                                       uint32_t(transfer_state.copy.bitbltbuf.desc.DPSM));
++}
++
++uint64_t GSInterface::hd_texture_upload(const TextureDescriptor &desc) const
++{
++	auto tex = hd_upload_hashes.find(uint32_t(desc.tex0.desc.TBP0));
++	return tex != hd_upload_hashes.end() ? tex->second : 0;
++}
++
++uint64_t GSInterface::hd_texture_key(const TextureDescriptor &desc) const
++{
++	auto tex = hd_upload_hashes.find(uint32_t(desc.tex0.desc.TBP0));
++	if (tex == hd_upload_hashes.end())
++		return 0;
++	uint64_t key = tex->second;
++	const uint32_t psm = uint32_t(desc.tex0.desc.PSM);
++	if (psm == PSMT8 || psm == PSMT4 || psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH)
++	{
++		if (hd_current_clut)
++			key ^= (hd_current_clut + 0x9e3779b97f4a7c15ull) * 0xbf58476d1ce4e5b9ull;
++	}
++	return key ? key : 1;
++}
++
+ void GSInterface::flush_pending_transfer(bool keep_alive)
+ {
+ 	if (transfer_state.host_to_local_active &&
+@@ -3014,6 +3089,8 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
+ 		transfer_state.copy.host_data_size = transfer_state.host_to_local_payload.size() * sizeof(uint64_t);
+ 		transfer_state.copy.host_data_size_offset = transfer_state.last_flushed_qwords * sizeof(uint64_t);
+ 		transfer_state.copy.host_data_size_required = transfer_state.required_qwords * sizeof(uint64_t);
++		if (transfer_state.host_to_local_payload.size() >= transfer_state.required_qwords)
++			hd_note_upload(); // LOCAL PATCH (ps2recomp): HD texture replacement
+ 
+ 		// This is an arbitrarily chosen value to deal with known problematic games.
+ 		constexpr uint32_t CopyCacheHazardLimit = 400;
+@@ -4264,6 +4341,37 @@ const void *GSInterface::map_vram_read(size_t offset, size_t size)
  	return static_cast<const uint8_t *>(renderer.begin_host_vram_access()) + offset;
  }
  
@@ -82,7 +203,7 @@ index ea00016..0b461c3 100644
  void GSInterface::flush()
  {
  	flush_pending_transfer(true);
-@@ -4445,6 +4482,7 @@ void GSInterface::set_debug_mode(const DebugMode &mode)
+@@ -4445,6 +4553,7 @@ void GSInterface::set_debug_mode(const DebugMode &mode)
  void GSInterface::set_hacks(const Hacks &hacks_)
  {
  	hacks = hacks_;
@@ -91,10 +212,18 @@ index ea00016..0b461c3 100644
  	if (!hacks.backbuffer_promotion)
  	{
 diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
-index 9f05da8..b797ada 100644
+index 9f05da8..721a71d 100644
 --- a/gs/gs_interface.hpp
 +++ b/gs/gs_interface.hpp
-@@ -234,6 +234,10 @@ struct Hacks
+@@ -13,6 +13,7 @@
+ #include "dynamic_array.hpp"
+ #include <stddef.h>
+ #include <vector>
++#include <map>
+ #include <type_traits>
+ 
+ namespace ParallelGS
+@@ -234,6 +235,10 @@ struct Hacks
  	// Can squeeze out more performance on lower powered devices in some cases
  	// where games abuse the GS's fill rate for e.g. ridiculously expensive fogging effects.
  	bool allow_blend_demote = false;
@@ -105,7 +234,7 @@ index 9f05da8..b797ada 100644
  };
  
  class SignalInterface
-@@ -281,6 +285,10 @@ public:
+@@ -281,6 +286,10 @@ public:
  	void *map_vram_write(size_t offset, size_t size);
  	void end_vram_write(size_t offset, size_t size);
  	const void *map_vram_read(size_t offset, size_t size);
@@ -116,25 +245,221 @@ index 9f05da8..b797ada 100644
  
  	void flush();
  
+@@ -340,6 +349,15 @@ private:
+ 		uint32_t fifo_readback_128b_size = 0;
+ 	} transfer_state;
+ 
++	// LOCAL PATCH (ps2recomp): HD texture replacement. Content hash of the last complete upload that started at each
++	// block (DBP), kept in GS order: a texture is recognised by the bytes the game uploaded, wherever it lands in VRAM.
++	std::map<uint32_t, uint64_t> hd_upload_hashes;
++	uint64_t hd_current_clut = 0;
++	uint32_t hd_current_cbp = 0;
++	void hd_note_upload();
++	uint64_t hd_texture_key(const TextureDescriptor &desc) const;
++	uint64_t hd_texture_upload(const TextureDescriptor &desc) const;
++
+ 	void flush_pending_transfer(bool keep_alive);
+ 	void check_pending_transfer();
+ 	void init_transfer();
 diff --git a/gs/gs_renderer.cpp b/gs/gs_renderer.cpp
-index dbe032d..0b51044 100644
+index dbe032d..2f2af69 100644
 --- a/gs/gs_renderer.cpp
 +++ b/gs/gs_renderer.cpp
-@@ -10,6 +10,9 @@
+@@ -10,6 +10,12 @@
  #include "bitops.hpp"
  #include "shaders/slangmosh.hpp"
  #include "shaders/swizzle_utils.h"
 +#include "shaders/texture_upscale_spv.h" // LOCAL PATCH (ps2recomp): Hacks::texture_upscale filter
++#include "hd_dynamic.hpp" // LOCAL PATCH (ps2recomp)
++#include <deque>
++#include <mutex>
 +#include <cstdio>
 +#include <cstdlib>
  #include "thread_id.hpp"
  #include "gs_util.hpp"
  #include "thread_name.hpp"
-@@ -1353,7 +1356,12 @@ Vulkan::ImageHandle GSRenderer::copy_cached_texture(const Vulkan::Image &img, co
+@@ -17,6 +23,23 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <climits>
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#else
++#include <dirent.h>
++#endif
++#include <memory>
++#include <string>
++#include <unordered_map>
++#include <unordered_set>
++// LOCAL PATCH (ps2recomp): PNG loading for HD texture replacement (static: no clash with other stb users).
++#define STB_IMAGE_STATIC
++#define STB_IMAGE_IMPLEMENTATION
++#define STBI_ONLY_PNG
++#include "../Granite/third_party/stb/stb/stb_image.h"
+ 
+ #if defined(__clang__)
+ #pragma clang diagnostic ignored "-Wformat-security"
+@@ -1307,6 +1330,11 @@ void GSRenderer::recycle_image_handle(Vulkan::ImageHandle image)
+ {
+ 	// Have to defer this until render pass is flushed, since an invalidate doesn't mean the texture is
+ 	// immune from reuse.
++	// LOCAL PATCH (ps2recomp): kept HD replacement images are never handed to another texture.
++	if (hd_gpu_image_set.count(image.get()))
++		return;
++	if (image->get_create_info().usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) // an HD image (create_cached_texture)
++		return;
+ 	if (Util::is_pow2(image->get_width()) && Util::is_pow2(image->get_height()) &&
+ 	    image->get_width() <= 1024 && image->get_height() <= 1024)
+ 	{
+@@ -1353,7 +1381,153 @@ Vulkan::ImageHandle GSRenderer::copy_cached_texture(const Vulkan::Image &img, co
  	return copy_img;
  }
  
 -Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &desc)
++// LOCAL PATCH (ps2recomp): HD texture replacement. PS2X_HD_TEXTURES=<folder> holds PNGs named after the texture's
++// content key (16 hex digits, optionally followed by "_anything"), any integer multiple of the original size.
++// PS2X_HD_LOG=1 prints the key of every texture the game creates, to name new files.
++namespace
++{
++struct HdImage
++{
++	uint32_t width = 0, height = 0;
++	std::vector<uint8_t> rgba; // alpha already in GS range (0x80 = opaque)
++};
++
++struct HdLibrary
++{
++	bool scanned = false;
++	std::unordered_map<uint64_t, std::string> files;
++	std::unordered_map<uint64_t, std::unique_ptr<HdImage>> loaded;
++
++	void scan()
++	{
++		scanned = true;
++		const char *env = getenv("PS2X_HD_TEXTURES");
++		if (!env || !*env)
++			return;
++		const std::string dir = env;
++		auto add = [&](const std::string &name)
++		{
++			if (name.size() < 20 || name.compare(name.size() - 4, 4, ".png") != 0 || (name[16] != '.' && name[16] != '_'))
++				return;
++			char *end = nullptr;
++			const std::string hex = name.substr(0, 16);
++			const uint64_t key = strtoull(hex.c_str(), &end, 16);
++			if (key && end && *end == '\0')
++				files[key] = dir + "/" + name;
++		};
++#ifdef _WIN32
++		WIN32_FIND_DATAA found;
++		HANDLE search = FindFirstFileA((dir + "\\*.png").c_str(), &found);
++		if (search != INVALID_HANDLE_VALUE)
++		{
++			do
++				add(found.cFileName);
++			while (FindNextFileA(search, &found));
++			FindClose(search);
++		}
++#else
++		if (DIR *d = opendir(dir.c_str()))
++		{
++			while (const dirent *e = readdir(d))
++				add(e->d_name);
++			closedir(d);
++		}
++#endif
++		fprintf(stderr, "[hd] %zu replacement textures in %s\n", files.size(), env);
++	}
++
++	const HdImage *find(uint64_t key)
++	{
++		if (!scanned)
++			scan();
++		auto it = files.find(key);
++		if (it == files.end())
++			return nullptr;
++		auto &slot = loaded[key];
++		if (!slot)
++		{
++			slot = std::make_unique<HdImage>();
++			int w = 0, h = 0, comp = 0;
++			stbi_uc *pixels = stbi_load(it->second.c_str(), &w, &h, &comp, 4);
++			if (pixels)
++			{
++				slot->width = uint32_t(w);
++				slot->height = uint32_t(h);
++				slot->rgba.assign(pixels, pixels + size_t(w) * size_t(h) * 4);
++				stbi_image_free(pixels);
++				for (size_t i = 3; i < slot->rgba.size(); i += 4)
++					slot->rgba[i] = uint8_t((uint32_t(slot->rgba[i]) * 128u + 127u) / 255u);
++				fprintf(stderr, "[hd] loaded %s (%dx%d)\n", it->second.c_str(), w, h);
++			}
++			else
++				fprintf(stderr, "[hd] cannot read %s\n", it->second.c_str());
++		}
++		return slot->width ? slot.get() : nullptr;
++	}
++};
++
++HdLibrary &hd_library()
++{
++	static HdLibrary library;
++	return library;
++}
++
++struct HdDynamicRegistry
++{
++	std::mutex lock;
++	std::unordered_map<uint64_t, HdDynamicGenerator> generators;
++	std::deque<uint64_t> order;
++};
++
++HdDynamicRegistry &hd_dynamic_registry()
++{
++	static HdDynamicRegistry registry;
++	return registry;
++}
++}
++
++void hd_register_dynamic(uint64_t upload_hash, HdDynamicGenerator generator)
++{
++	constexpr size_t MaxGenerators = 4096;
++	auto &r = hd_dynamic_registry();
++	std::lock_guard<std::mutex> hold(r.lock);
++	if (!upload_hash || !r.generators.emplace(upload_hash, std::move(generator)).second)
++		return;
++	r.order.push_back(upload_hash);
++	while (r.order.size() > MaxGenerators)
++	{
++		r.generators.erase(r.order.front());
++		r.order.pop_front();
++	}
++}
++
++bool hd_has_dynamic(uint64_t upload_hash)
++{
++	auto &r = hd_dynamic_registry();
++	std::lock_guard<std::mutex> hold(r.lock);
++	return upload_hash && r.generators.count(upload_hash) != 0;
++}
++
++std::shared_ptr<const HdDynamicImage> hd_make_dynamic(uint64_t upload_hash)
++{
++	HdDynamicGenerator generator;
++	{
++		auto &r = hd_dynamic_registry();
++		std::lock_guard<std::mutex> hold(r.lock);
++		auto it = r.generators.find(upload_hash);
++		if (it == r.generators.end())
++			return {};
++		generator = it->second;
++	}
++	return generator ? generator() : nullptr;
++}
++
 +void GSRenderer::set_texture_upscale(uint32_t factor)
 +{
 +	texture_upscale = factor >= 4 ? 4 : factor >= 2 ? 2 : 1;
@@ -144,7 +469,7 @@ index dbe032d..0b51044 100644
  {
  	if (!device)
  		return {};
-@@ -1423,7 +1431,74 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
+@@ -1423,7 +1597,179 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
  	barrier.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
  
  	post_image_barriers.push_back(barrier);
@@ -153,7 +478,112 @@ index dbe032d..0b51044 100644
 +	// LOCAL PATCH (ps2recomp): magnified copy (Hacks::texture_upscale) of an ordinary single-level texture. The decoded
 +	// texture stays the upload target; flush_cache_upload filters it into the copy, which is what gets sampled.
 +	Vulkan::ImageHandle upscaled;
-+	uint32_t factor = texture_upscale;
++	Vulkan::BufferHandle hd_pixels;
++	bool hd_cached = false;
++	const uint64_t hd_gpu_key = desc.hd_key ^ ((uint64_t(desc.rect.x) | (uint64_t(desc.rect.y) << 16) |
++	                                            (uint64_t(desc.rect.width) << 32) | (uint64_t(desc.rect.height) << 48)) *
++	                                           0x9e3779b97f4a7c15ull);
++	if (desc.hd_key && desc.rect.levels == 1 && desc.samples <= 1)
++	{
++		auto cached = hd_gpu_images.find(hd_gpu_key);
++		if (cached != hd_gpu_images.end())
++		{
++			upscaled = cached->second;
++			hd_cached = true;
++			auto lru = hd_dynamic_lru_pos.find(hd_gpu_key);
++			if (lru != hd_dynamic_lru_pos.end())
++				hd_dynamic_lru.splice(hd_dynamic_lru.end(), hd_dynamic_lru, lru->second);
++		}
++	}
++	if (!hd_cached && desc.hd_key && desc.rect.levels == 1 && desc.samples <= 1)
++	{
++		// A PS2X_HD_TEXTURES file, else an image a generator makes for this upload (hd_dynamic.hpp).
++		const HdImage *hd_file = hd_library().find(desc.hd_key);
++		std::shared_ptr<const HdDynamicImage> hd_made;
++		if (!hd_file && desc.hd_upload && hd_has_dynamic(desc.hd_upload))
++			hd_made = hd_make_dynamic(desc.hd_upload);
++		const uint32_t hd_width = hd_file ? hd_file->width : hd_made ? hd_made->width : 0;
++		const uint32_t hd_height = hd_file ? hd_file->height : hd_made ? hd_made->height : 0;
++		const uint8_t *hd_rgba = hd_file ? hd_file->rgba.data() : hd_made ? hd_made->rgba.data() : nullptr;
++		if (hd_made && hd_made->rgba.size() < size_t(hd_width) * hd_height * 4)
++			hd_rgba = nullptr;
++		if (hd_rgba && hd_width && hd_height)
++		{
++			const uint32_t full_w = 1u << uint32_t(desc.tex0.desc.TW), full_h = 1u << uint32_t(desc.tex0.desc.TH);
++			const uint32_t sx = hd_width / full_w, sy = hd_height / full_h;
++			if (sx >= 1 && sy >= 1 && hd_width == sx * full_w && hd_height == sy * full_h &&
++			    desc.rect.x + desc.rect.width <= full_w && desc.rect.y + desc.rect.height <= full_h)
++			{
++				// The part of the texture this image covers, at the HD scale.
++				const uint32_t out_w = desc.rect.width * sx, out_h = desc.rect.height * sy;
++				std::vector<uint8_t> crop(size_t(out_w) * out_h * 4);
++				for (uint32_t y = 0; y < out_h; y++)
++					memcpy(&crop[size_t(y) * out_w * 4],
++					       &hd_rgba[(size_t(desc.rect.y * sy + y) * hd_width + desc.rect.x * sx) * 4], size_t(out_w) * 4);
++				Vulkan::BufferCreateInfo binfo = {};
++				binfo.domain = Vulkan::BufferDomain::Host;
++				binfo.size = crop.size();
++				binfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++				hd_pixels = device->create_buffer(binfo, crop.data());
++
++				Vulkan::ImageCreateInfo info = Vulkan::ImageCreateInfo::immutable_2d_image(out_w, out_h, VK_FORMAT_R8G8B8A8_UNORM);
++				info.levels = 1;
++				info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++				info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++				             VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++				info.misc |= Vulkan::IMAGE_MISC_CREATE_PER_MIP_LEVEL_VIEWS_BIT;
++				stats.allocated_image_memory += info.width * info.height * sizeof(uint32_t);
++				upscaled = device->create_image(info);
++				if (!hd_pixels || !upscaled)
++				{
++					hd_pixels.reset();
++					upscaled.reset();
++				}
++				else
++				{
++					hd_gpu_images[hd_gpu_key] = upscaled;
++					hd_gpu_image_set.insert(upscaled.get());
++					if (hd_made)
++					{
++						constexpr size_t MaxDynamicImages = 160;
++						hd_dynamic_lru.push_back(hd_gpu_key);
++						hd_dynamic_lru_pos[hd_gpu_key] = std::prev(hd_dynamic_lru.end());
++						while (hd_dynamic_lru.size() > MaxDynamicImages)
++						{
++							const uint64_t old = hd_dynamic_lru.front();
++							hd_dynamic_lru.pop_front();
++							hd_dynamic_lru_pos.erase(old);
++							auto it = hd_gpu_images.find(old);
++							if (it != hd_gpu_images.end())
++							{
++								hd_gpu_image_set.erase(it->second.get());
++								hd_gpu_images.erase(it);
++							}
++						}
++					}
++					VkImageMemoryBarrier2 up = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
++					up.image = upscaled->get_image();
++					up.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++					up.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++					up.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++					up.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++					up.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++					up.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++					up.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++					up.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
++					pre_image_barriers.push_back(up);
++					up.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
++					up.newLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
++					up.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++					up.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++					up.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++					up.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
++					post_image_barriers.push_back(up);
++				}
++			}
++		}
++	}
++	uint32_t factor = (hd_pixels || hd_cached) ? 1 : texture_upscale;
 +	while (factor > 1 && (desc.rect.width * factor > 2048 || desc.rect.height * factor > 2048))
 +		factor >>= 1;
 +	static const bool upscale_debug = getenv("PS2X_PGS_UPSCALE_DEBUG") != nullptr;
@@ -216,11 +646,11 @@ index dbe032d..0b51044 100644
 +		}
 +	}
 +
-+	texture_uploads.push_back({ img, desc, upscaled });
++	texture_uploads.push_back({ img, desc, upscaled, hd_pixels, hd_cached });
  
  	if (enable_timestamps)
  	{
-@@ -1431,7 +1506,7 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
+@@ -1431,7 +1777,7 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
  		device->register_time_interval("CPU", std::move(start_ts), std::move(end_ts), "create-cached-texture");
  	}
  
@@ -229,14 +659,25 @@ index dbe032d..0b51044 100644
  }
  
  void GSRenderer::allocate_upload_indirection(TextureAnalysis &analysis, TextureUpload &upload)
-@@ -3914,6 +3989,34 @@ void GSRenderer::flush_cache_upload()
+@@ -3914,6 +4260,45 @@ void GSRenderer::flush_cache_upload()
  	for (auto &upload : texture_uploads)
  		upload_texture(upload);
  
 +	// LOCAL PATCH (ps2recomp): filter the decoded textures into their magnified copies (Hacks::texture_upscale).
 +	bool any_upscaled = false;
++	// HD replacements: their pixels are copied in, not filtered.
 +	for (auto &upload : texture_uploads)
-+		any_upscaled = any_upscaled || bool(upload.upscaled);
++	{
++		if (!upload.hd_pixels)
++			continue;
++		VkBufferImageCopy region = {};
++		region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
++		region.imageExtent = { upload.upscaled->get_width(), upload.upscaled->get_height(), 1 };
++		device->get_device_table().vkCmdCopyBufferToImage(cmd.get_command_buffer(), upload.hd_pixels->get_buffer(),
++		                                                  upload.upscaled->get_image(), VK_IMAGE_LAYOUT_GENERAL, 1, &region);
++	}
++	for (auto &upload : texture_uploads)
++		any_upscaled = any_upscaled || (bool(upload.upscaled) && !upload.hd_pixels && !upload.hd_cached);
 +	if (any_upscaled && texture_upscale_program)
 +	{
 +		cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -245,7 +686,7 @@ index dbe032d..0b51044 100644
 +		cmd.set_program(texture_upscale_program);
 +		for (auto &upload : texture_uploads)
 +		{
-+			if (!upload.upscaled)
++			if (!upload.upscaled || upload.hd_pixels || upload.hd_cached)
 +				continue;
 +			struct
 +			{
@@ -265,10 +706,38 @@ index dbe032d..0b51044 100644
  	{
  		end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 diff --git a/gs/gs_renderer.hpp b/gs/gs_renderer.hpp
-index d9acc50..5f4d82f 100644
+index d9acc50..739ff09 100644
 --- a/gs/gs_renderer.hpp
 +++ b/gs/gs_renderer.hpp
-@@ -262,7 +262,9 @@ public:
+@@ -5,6 +5,7 @@
+ 
+ #pragma once
+ 
++#include <list> // LOCAL PATCH (ps2recomp)
+ #include "gs_registers.hpp"
+ #include "muglm/muglm.hpp"
+ #include "device.hpp"
+@@ -15,6 +16,8 @@
+ #include <queue>
+ #include <future>
+ #include <atomic>
++#include <unordered_map> // LOCAL PATCH (ps2recomp): HD replacement images
++#include <unordered_set>
+ #include <condition_variable>
+ #include <thread>
+ 
+@@ -96,6 +99,10 @@ struct TextureDescriptor
+ 	uint32_t samples;
+ 	uint32_t latest_palette_bank; // Purely for debug, so we can observe CLUT memoization.
+ 	Util::Hash hash; // Purely for debug.
++	// LOCAL PATCH (ps2recomp): HD texture replacement. Content key of the upload(s) the texture is read from (texture
++	// data and palette), 0 when unknown. Not compared nor hashed.
++	uint64_t hd_key = 0;
++	uint64_t hd_upload = 0; // hash of the texture data upload alone (hd_dynamic.hpp), 0 when unknown
+ 
+ 	// This information is purely implied from the desc, so don't compare or hash it.
+ 	TexRect rect;
+@@ -262,7 +269,9 @@ public:
  	void mark_clut_read(uint32_t clut_instance);
  	void rewind_clut_instance(uint32_t index);
  
@@ -279,24 +748,83 @@ index d9acc50..5f4d82f 100644
  	// Should always be called after create_cached_texture().
  	// We'll be able to do some last minute modifications to the upload descriptor
  	// depending on the page tracker state, e.g. to enable shadow copy strategy.
-@@ -367,6 +369,8 @@ private:
+@@ -367,6 +376,12 @@ private:
  	{
  		Vulkan::ImageHandle image;
  		TextureDescriptor desc;
 +		// LOCAL PATCH (ps2recomp): the magnified copy that is sampled instead of image (empty: none).
 +		Vulkan::ImageHandle upscaled;
++		// LOCAL PATCH (ps2recomp): HD replacement pixels, copied into upscaled instead of filtering (empty: none).
++		Vulkan::BufferHandle hd_pixels;
++		// LOCAL PATCH (ps2recomp): upscaled is an HD replacement already on the GPU (nothing to copy or filter).
++		bool hd_cached = false;
  		Scratch scratch;
  		struct
  		{
-@@ -531,6 +535,8 @@ private:
+@@ -531,6 +546,19 @@ private:
  	FlushStats stats = {}, total_stats = {};
  	void check_flush_stats();
  	bool enable_timestamps = false;
 +	uint32_t texture_upscale = 1;
 +	Vulkan::Program *texture_upscale_program = nullptr;
++	// LOCAL PATCH (ps2recomp): HD replacement images, made once per (key, rect) and kept: building them again on every
++	// texture cache miss (crop + staging buffer + new image, up to 8 MiB) stalled the game for 300+ ms in Mac Anu.
++	std::unordered_map<uint64_t, Vulkan::ImageHandle> hd_gpu_images;
++	std::unordered_set<const Vulkan::Image *> hd_gpu_image_set;
++	// Images made by a run-time generator (hd_dynamic.hpp) change with the game's text: only the most recently used
++	// ones are kept.
++	std::list<uint64_t> hd_dynamic_lru;
++public:
++	bool is_hd_image(const Vulkan::Image *image) const { return image && hd_gpu_image_set.count(image) != 0; }
++private:
++	std::unordered_map<uint64_t, std::list<uint64_t>::iterator> hd_dynamic_lru_pos;
  
  	Vulkan::ImageHandle vsync_last_fields[4];
  	Vulkan::ImageHandle fastmad_deinterlace(Vulkan::CommandBuffer &cmd, const VSyncInfo &vsync);
+diff --git a/gs/hd_dynamic.hpp b/gs/hd_dynamic.hpp
+new file mode 100644
+index 0000000..f853601
+--- /dev/null
++++ b/gs/hd_dynamic.hpp
+@@ -0,0 +1,38 @@
++// LOCAL PATCH (ps2recomp): HD images made at run time for a texture upload (text the game rasterizes, ...).
++// The game side registers a generator under the hash of the host->local transfer that fills the texture; the renderer
++// calls it when it builds that texture and samples the result instead of the PS2 texels, like a PS2X_HD_TEXTURES file.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <vector>
++
++namespace ParallelGS
++{
++struct HdDynamicImage
++{
++	uint32_t width = 0, height = 0; // an integer multiple of the texture's full size (1 << TW, 1 << TH)
++	std::vector<uint8_t> rgba;      // alpha in GS range (0x80 = opaque)
++};
++
++using HdDynamicGenerator = std::function<std::shared_ptr<const HdDynamicImage>()>;
++
++// Hash of a transfer's payload as the renderer computes it (bytes = the whole transfer, dpsm = BITBLTBUF.DPSM).
++inline uint64_t hd_upload_hash(const void *data, size_t bytes, uint32_t dpsm)
++{
++	const auto *p = static_cast<const uint8_t *>(data);
++	uint64_t h = 0xcbf29ce484222325ull;
++	for (size_t i = 0; i < bytes; i++)
++		h = (h ^ p[i]) * 0x100000001b3ull;
++	h ^= uint64_t(dpsm) << 56;
++	return h ? h : 1;
++}
++
++// Thread safe. Registering a hash again keeps the first generator. The registry forgets the oldest entries past a cap.
++void hd_register_dynamic(uint64_t upload_hash, HdDynamicGenerator generator);
++bool hd_has_dynamic(uint64_t upload_hash);
++// Runs the generator (on the caller's thread); null when none is registered or it fails.
++std::shared_ptr<const HdDynamicImage> hd_make_dynamic(uint64_t upload_hash);
++}
 diff --git a/gs/shaders/texture_upscale.comp b/gs/shaders/texture_upscale.comp
 new file mode 100644
 index 0000000..7ff2e6b

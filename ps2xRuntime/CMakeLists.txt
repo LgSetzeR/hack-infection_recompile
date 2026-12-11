@@ -596,7 +596,8 @@ if(PS2X_PGS_DIR AND NOT PS2X_IS_VITA AND NOT APPLE)
         set(PARALLEL_GS_STANDALONE ON CACHE BOOL "" FORCE)
         # paraLLEl-GS picks the static MSVC runtime unless one is set; the runtime links the DLL one.
         set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
-        # LOCAL PATCH: our paraLLEl-GS changes (patches/*.patch: the HD texture filter, video.texture_upscale) are applied
+        # LOCAL PATCH: our paraLLEl-GS changes (patches/*.patch: the HD texture filter, video.texture_upscale, and the HD
+        # texture replacement, PS2X_HD_TEXTURES) are applied
         # to the checkout once; a checkout they no longer fit still builds, without them.
         set(_ps2x_pgs_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/parallel-gs-texture-upscale.patch")
         set(_ps2x_pgs_patched OFF)
@@ -629,6 +630,8 @@ if(PS2X_PGS_DIR AND NOT PS2X_IS_VITA AND NOT APPLE)
         target_sources(ps2_runtime PRIVATE src/lib/gs/gs_pgs.cpp src/lib/gs/gs_pcsx2.cpp)
         target_link_libraries(ps2_runtime PUBLIC parallel-gs)
         target_compile_definitions(ps2_runtime PUBLIC PS2X_HAVE_PGS=1)
+        # LOCAL PATCH: HD text (games/dothack/dothack_text.cpp) rasterizes TrueType letters with stb_truetype.
+        target_include_directories(ps2_runtime PUBLIC "${PS2X_PGS_DIR}/Granite/third_party/stb/stb")
         if(_ps2x_pgs_patched)
             target_compile_definitions(ps2_runtime PRIVATE PS2X_PGS_TEXTURE_UPSCALE_PATCH=1)
         endif()
