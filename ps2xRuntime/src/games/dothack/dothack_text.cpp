@@ -12,9 +12,11 @@
 //
 // PS2X_HD_TEXT=0 turns it off. PS2X_HD_TEXT_FONT=<file>[,index] picks the font. PS2X_HD_TEXT_SCALE (1..8) is the
 // page's scale (default: the renderer's samples per pixel, from PS2X_PGS_SCALE).
+// PS2X_HD_TEXT_LOG=1 lists every page Extract builds (address, size, hash, text).
 #include "game_overrides.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
+#include "runtime/ee_scheduler.h"
 #include <ps2_recompiled_functions.h>
 
 #include <algorithm>
@@ -555,9 +557,18 @@ namespace
         const uint32_t psm = uint32_t(tex0 >> 20) & 0x3Fu;
         const uint32_t bytes = w * h / 2;
         page &= 0x01FFFFFFu;
+        const uint64_t key = page + bytes <= PS2_RAM_SIZE ? ParallelGS::hd_upload_hash(rdram + page, bytes, psm) : 0;
+        static const bool logIt = std::getenv("PS2X_HD_TEXT_LOG") != nullptr;
+        if (logIt)
+        {
+            std::string t;
+            for (const PlacedGlyph &g : glyphs)
+                t += g.idx < kAsciiGlyphs ? char(0x20 + g.idx) : '~';
+            std::fprintf(stderr, "[hdtext] self=%06x which=%u page=%06x %ux%u psm=%x type=%d hash=%016llx glyphs=%zu '%s'\n", self,
+                         which, page, w, h, psm, type, (unsigned long long)key, glyphs.size(), t.c_str());
+        }
         if (psm != 0x14u || w != 128u || h != 128u || page + bytes > PS2_RAM_SIZE)
             return;
-        const uint64_t key = ParallelGS::hd_upload_hash(rdram + page, bytes, psm);
         if (ParallelGS::hd_has_dynamic(key))
             return;
         std::shared_ptr<HdFont> font = g_font;
@@ -567,8 +578,15 @@ namespace
 
     void hookExtract(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        // A thread switch inside a generated function returns from it early and later re-enters it in the middle;
+        // such a re-entry is not a new call.
+        if (ctx->pc != 0x0015D490u)
+        {
+            g_origExtract(rdram, ctx, runtime);
+            return;
+        }
         // The string may be in the scratchpad (the field menu builds its lists there).
-        const uint32_t self = GPR_U32(ctx, 4) & 0x01FFFFFFu, str = GPR_U32(ctx, 5);
+        const uint32_t self = GPR_U32(ctx, 4) & 0x01FFFFFFu, str = GPR_U32(ctx, 5), ret = GPR_U32(ctx, 31);
         uint8_t text[260] = {};
         for (int i = 0; i < 256; i++)
         {
@@ -585,9 +603,12 @@ namespace
         if (g_font && type >= 0 && type <= 2)
             glyphs = layout(text, type, rdram);
 #endif
+        // Run it to its return: the page is hashed right after, so it must be complete.
+        runtime->eeScheduler().holdCheckpoints(true);
         g_origExtract(rdram, ctx, runtime);
+        runtime->eeScheduler().holdCheckpoints(false);
 #if PS2X_HAVE_PGS
-        if (g_font && !glyphs.empty())
+        if (g_font && !glyphs.empty() && ctx->pc == ret)
             registerPage(rdram, self, glyphs, type);
 #endif
     }
