@@ -337,8 +337,9 @@ namespace ps2x::settings
                 add({"video", "edge_aa", "Edge anti-aliasing (PCSX2)",
                      "The PS2's own edge smoothing (GS AA1) on the polygons that ask for it.", Kind::Bool, "false",
                      "RRV_PCSX2_GS_FULL_HWAA1", {}, {}, 0, 0, nullptr, false});
-                Definition aniso{"video", "anisotropic", "Anisotropic filtering (PCSX2)",
-                                 "Sharper textures on surfaces seen at an angle (floors, walls).", Kind::Choice, "2",
+                Definition aniso{"video", "anisotropic", "Filtro anisotrópico",
+                                 "Texturas nítidas em superfícies vistas de lado (chão, paredes, estradas ao longe). "
+                                 "Mais amostras custam mais da placa de vídeo. Vale ao reiniciar o jogo.", Kind::Choice, "4",
                                  "RRV_PCSX2_GS_ANISO", {"off", "2", "4", "8", "16"}, {"Off", "2x", "4x", "8x", "16x"}, 0, 0,
                                  nullptr, false};
                 aniso.choiceEnvironment = {"", "2", "4", "8", "16"};
@@ -367,6 +368,23 @@ namespace ps2x::settings
                      "Escurece cantos e encontros de superfícies usando a profundidade da cena (só no Vulkan). "
                      "Custa um pouco de desempenho, 0 = desligado.",
                      Kind::Number, "0", "PS2X_POSTFX_SSAO", {}, {}, 0, 100, "Off", true});
+                add({"video", "postfx_ao_mode", "Tipo de oclusão",
+                     "SSAO conta os vizinhos mais próximos da câmera; GTAO mede o horizonte em volta de cada ponto: "
+                     "cantos mais definidos e chão plano sem manchas, custa um pouco mais.",
+                     Kind::Choice, "gtao", "PS2X_POSTFX_AO_MODE", {"ssao", "gtao"}, {"SSAO (rápido)", "GTAO (horizonte)"},
+                     0, 0, nullptr, true});
+                add({"video", "postfx_dof", "Profundidade de campo",
+                     "Desfoca o fundo atrás do que está no meio da tela (foco automático), como uma lente de câmera. "
+                     "O HUD e os menus ficam nítidos (só no Vulkan), 0 = desligado.",
+                     Kind::Number, "0", "PS2X_POSTFX_DOF", {}, {}, 0, 100, "Off", true});
+                add({"video", "postfx_lut", "Correção de cor",
+                     "Um tom de cor para a imagem toda: ALTIMIT (frio, digital), Crepúsculo (quente), Cinema (verde-azulado "
+                     "e laranja) ou um arquivo lut.png ao lado do jogo (faixa de N quadros N x N, como o do ReShade).",
+                     Kind::Choice, "off", "PS2X_POSTFX_LUT", {"off", "altimit", "crepusculo", "cinema", "arquivo"},
+                     {"Desligada", "ALTIMIT", "Crepúsculo", "Cinema", "Arquivo lut.png"}, 0, 0, nullptr, true});
+                add({"video", "postfx_lut_strength", "Força da correção de cor",
+                     "Quanto da correção de cor entra na imagem.", Kind::Number, "60", "PS2X_POSTFX_LUT_STRENGTH", {}, {}, 0,
+                     100, "Off", true});
                 add({"video", "sharp_textures", "Texturas nítidas (Vulkan)",
                      "Usa sempre o nível mais detalhado das texturas (sem mipmaps): mais detalhe à distância em "
                      "resolução alta, pode cintilar um pouco.", Kind::Bool, "false", "PS2X_PGS_SHARP_TEXTURES", {}, {}, 0,

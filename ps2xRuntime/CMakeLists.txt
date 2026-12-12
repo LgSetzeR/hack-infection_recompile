@@ -596,7 +596,8 @@ if(PS2X_PGS_DIR AND NOT PS2X_IS_VITA AND NOT APPLE)
         set(PARALLEL_GS_STANDALONE ON CACHE BOOL "" FORCE)
         # paraLLEl-GS picks the static MSVC runtime unless one is set; the runtime links the DLL one.
         set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
-        # LOCAL PATCH: our paraLLEl-GS changes (patches/*.patch: the HD texture filter, video.texture_upscale, and the HD
+        # LOCAL PATCH: our paraLLEl-GS changes (patches/*.patch: the HD texture filter, video.texture_upscale, anisotropic
+        # filtering, video.anisotropic, and the HD
         # texture replacement, PS2X_HD_TEXTURES) are applied
         # to the checkout once; a checkout they no longer fit still builds, without them.
         set(_ps2x_pgs_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/parallel-gs-texture-upscale.patch")
@@ -625,6 +626,14 @@ if(PS2X_PGS_DIR AND NOT PS2X_IS_VITA AND NOT APPLE)
                     message(WARNING "[pgs] could not apply ${_ps2x_pgs_patch} (HD texture filter off): ${_ps2x_err}")
                 endif()
             endif()
+        endif()
+        # LOCAL PATCH: the patch also changes the GS ubershader (anisotropic filtering, video.anisotropic); its compiled
+        # SPIR-V (gs/shaders/slangmosh.hpp, from Granite's slangmosh: see gs/slangmosh.sh) is kept packed beside the patch
+        # instead of as a diff, and is copied in only when it differs, so it does not rebuild every time.
+        set(_ps2x_pgs_shaders "${CMAKE_CURRENT_SOURCE_DIR}/patches/parallel-gs-shaders.tar.gz")
+        if(_ps2x_pgs_patched AND EXISTS "${_ps2x_pgs_shaders}")
+            file(ARCHIVE_EXTRACT INPUT "${_ps2x_pgs_shaders}" DESTINATION "${CMAKE_BINARY_DIR}/pgs-shaders")
+            configure_file("${CMAKE_BINARY_DIR}/pgs-shaders/slangmosh.hpp" "${PS2X_PGS_DIR}/gs/shaders/slangmosh.hpp" COPYONLY)
         endif()
         add_subdirectory("${PS2X_PGS_DIR}" "${CMAKE_BINARY_DIR}/parallel-gs" EXCLUDE_FROM_ALL)
         target_sources(ps2_runtime PRIVATE src/lib/gs/gs_pgs.cpp src/lib/gs/gs_pcsx2.cpp)

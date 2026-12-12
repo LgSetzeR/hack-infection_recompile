@@ -1,5 +1,6 @@
 #include "runtime/gs/gs_pgs.h"
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_settings.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 
@@ -236,6 +237,21 @@ namespace ps2x::pgs
                 {
                     hacks.texture_upscale = static_cast<uint32_t>(up[0] - '0');
                     std::fprintf(stderr, "[pgs] HD texture filter %ux\n", hacks.texture_upscale);
+                }
+                // LOCAL PATCH: settings video.anisotropic (off/2/4/8/16; PS2X_PGS_ANISO overrides): anisotropic
+                // filtering in the GS shader (patched paraLLEl-GS).
+                {
+                    const char *env = std::getenv("PS2X_PGS_ANISO");
+                    const std::string aniso = env ? env : ps2x::settings::get("video", "anisotropic");
+                    const int taps = std::atoi(aniso.c_str());
+                    if (taps >= 2)
+                    {
+                        hacks.anisotropic = static_cast<uint32_t>(taps);
+                        // PS2X_PGS_ANISO_SPLIT=1: only the right half filtered, for side-by-side comparisons.
+                        if (const char *split = std::getenv("PS2X_PGS_ANISO_SPLIT"); split && split[0] == '1')
+                            hacks.anisotropic_split = true;
+                        std::fprintf(stderr, "[pgs] anisotropic filtering %dx\n", taps);
+                    }
                 }
 #endif
                 s.gs.set_hacks(hacks);
@@ -488,6 +504,14 @@ namespace ps2x::pgs
         uint32_t height = static_cast<uint32_t>((display >> 44) & 0x7FFu) + 1u;
         width = std::min<uint32_t>(width, fbw * 64u);
         height = std::min<uint32_t>(height, 1024u);
+        {
+            static int s_logged = 0;
+            if (std::getenv("PS2X_POSTFX_SHOW") && (s_logged++ % 300) == 0)
+                std::fprintf(stderr, "[postfx] zbuf0 zbp %u psm %x zmsk %u | zbuf1 zbp %u psm %x zmsk %u | frame0 fbp %u fbw %u | frame1 fbp %u | %ux%u\n",
+                             unsigned(regs.ctx[0].zbuf.desc.ZBP), unsigned(regs.ctx[0].zbuf.desc.PSM), unsigned(regs.ctx[0].zbuf.desc.ZMSK),
+                             unsigned(regs.ctx[1].zbuf.desc.ZBP), unsigned(regs.ctx[1].zbuf.desc.PSM), unsigned(regs.ctx[1].zbuf.desc.ZMSK),
+                             unsigned(regs.ctx[0].frame.desc.FBP), unsigned(regs.ctx[0].frame.desc.FBW), unsigned(regs.ctx[1].frame.desc.FBP), width, height);
+        }
 #ifdef PS2X_PGS_TEXTURE_UPSCALE_PATCH
         // Without waiting for the GPU (that stalled this thread, and with it the game, every frame): ask for the copy now
         // and decode it a frame or two later, when the GPU got there. Ambient occlusion lags the picture by that much.
@@ -971,6 +995,18 @@ namespace ps2x::pgs
             return false;
         std::memcpy(dst, vram, size);
         return true;
+    }
+
+    uint64_t hdTextureKey(uint32_t tbp0, uint32_t psm)
+    {
+        if (ps2x::pcsx2gs::wanted() || !active())
+            return 0;
+        drain();
+        State &s = state();
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (!startLocked(s))
+            return 0;
+        return s.gs.hd_key_for(tbp0, psm);
     }
 
     void shutdown()

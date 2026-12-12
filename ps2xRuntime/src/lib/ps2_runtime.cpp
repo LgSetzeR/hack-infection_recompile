@@ -3990,6 +3990,27 @@ uniform float vibrance;
 uniform float aoStrength;
 uniform sampler2D texture1; // depth: r = GS Z / 2^24 (0 far .. 1 near), picture-sized
 uniform int aoValid;
+// LOCAL PATCH: more post effects. aoMode 1: ambient occlusion from the horizon around each pixel (GTAO-like) instead of
+// the plain neighbour count. dof: depth of field, focused at focusZ (the depth in the middle of the picture, from the
+// CPU). lutMode: colour grading, 1 ALTIMIT (cool, digital), 2 twilight (warm), 3 cinema (teal and orange), 4 a LUT file
+// (texture2: a strip of N tiles of N x N, blue picks the tile, as ReShade's lut.png), mixed in by lutStrength.
+uniform int aoMode;
+uniform float dof;
+uniform float focusZ;
+uniform int lutMode;
+uniform float lutStrength;
+uniform sampler2D texture2;
+uniform vec2 lutSize;
+uniform int debugView; // PS2X_POSTFX_SHOW: 1 depth, 2 occlusion, 3 blur amount, 4 HUD mask
+uniform sampler2D texture3; // HUD mask: cells of 4 x 4 frame pixels, r = 1 where the HUD was drawn
+uniform vec2 maskScale;     // picture uv (0..1) -> mask uv
+uniform int maskValid;
+float hudAt(vec2 uv)
+{
+    if (maskValid == 0)
+        return 0.0;
+    return texture(texture3, uv / pictureUv * maskScale).r;
+}
 out vec4 finalColor;
 
 float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
@@ -4087,7 +4108,7 @@ float depthAt(vec2 uv) { return texture(texture1, uv / pictureUv).r; }
 float occlusion(vec2 uv)
 {
     float d = depthAt(uv);
-    if (d <= 0.0)
+    if (d <= 0.0 || hudAt(uv) > 0.5)
         return 1.0;
     float occ = 0.0;
     vec2 radius = vec2(0.010, 0.013) * pictureUv;
@@ -4101,6 +4122,114 @@ float occlusion(vec2 uv)
         occ += diff > d * 0.0008 ? smoothstep(range * 4.0, range, diff) : 0.0;
     }
     return 1.0 - occ / 12.0;
+}
+
+// GTAO-like: in 4 directions, the highest point on each side of the pixel, as the sine of its elevation; a flat
+// surface has one side up and the other down (they cancel), a corner or a crease has both up. Heights are GS Z
+// differences relative to the pixel's Z (Z is affine on screen over a plane, so planes cancel exactly), the depth
+// picture is filtered, and only the steps are jittered (a turning pattern per pixel showed as grain).
+float horizonOcclusion(vec2 uv)
+{
+    float d = depthAt(uv);
+    if (d <= 0.0 || hudAt(uv) > 0.5)
+        return 1.0;
+    vec2 radius = vec2(0.024, 0.032) * pictureUv;
+    float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float occ = 0.0;
+    for (int dir = 0; dir < 4; ++dir)
+    {
+        float a = (float(dir) + 0.125) * 0.785398;
+        vec2 step = vec2(cos(a), sin(a)) * radius;
+        float h1 = -1.0, h2 = -1.0;
+        for (int i = 1; i <= 6; ++i)
+        {
+            float t = (float(i) - 0.75 + 0.5 * noise) / 6.0;
+            float dist = t * 0.05;
+            float da = depthAt(uv + step * t), db = depthAt(uv - step * t);
+            if (da > 0.0)
+            {
+                float dz = (da - d) / d; // > 0: that point is nearer the camera
+                float h = dz / sqrt(dz * dz + dist * dist);
+                h1 = max(h1, mix(-1.0, h, 1.0 - smoothstep(0.08, 0.25, dz))); // a whole object in front does not count
+            }
+            if (db > 0.0)
+            {
+                float dz = (db - d) / d;
+                float h = dz / sqrt(dz * dz + dist * dist);
+                h2 = max(h2, mix(-1.0, h, 1.0 - smoothstep(0.08, 0.25, dz)));
+            }
+        }
+        occ += max(h1 + h2 - 0.1, 0.0) * 0.5; // a small bias: rounding in the depth does not darken flat ground
+    }
+    return clamp(1.0 - occ / 4.0 * 1.5, 0.0, 1.0);
+}
+
+// How blurred a pixel at depth z is, 0 .. 1: only what lies well behind the focus (from 1.7x its distance, fully at
+// 10x); nothing in front of it is blurred (a character nearer than the middle of the picture stays sharp).
+float blurOf(float z)
+{
+    if (z <= 0.0 || focusZ <= 0.0)
+        return 0.0; // nothing drawn there: kept sharp
+    float r = z / focusZ; // = focus distance / distance
+    return clamp((0.6 - r) * 2.0, 0.0, 1.0);
+}
+
+vec3 depthOfField(vec2 uv, vec3 color)
+{
+    if (hudAt(uv) > 0.5)
+        return color; // the HUD stays sharp
+    float coc = blurOf(depthAt(uv));
+    if (coc < 0.03)
+        return color;
+    vec2 radius = vec2(0.0045, 0.006) * pictureUv * (0.5 + 1.5 * dof) * coc;
+    vec3 sum = color;
+    float total = 1.0;
+    for (int i = 0; i < 16; ++i)
+    {
+        float a = float(i) * 2.399963;
+        float r = sqrt((float(i) + 0.5) / 16.0);
+        vec2 p = uv + vec2(cos(a), sin(a)) * radius * r;
+        float c = blurOf(depthAt(p));
+        float w = clamp(c / coc, 0.0, 1.0) * (1.0 - hudAt(p)); // a sharp pixel nearby (or the HUD) does not smear in
+        sum += texture(texture0, p).rgb * w;
+        total += w;
+    }
+    return mix(color, sum / total, smoothstep(0.03, 0.25, coc) * clamp(dof * 2.0, 0.0, 1.0));
+}
+
+vec3 tone(vec3 c, vec3 shadows, vec3 highlights, float contrast, float saturation)
+{
+    float l = luma(c);
+    c *= mix(shadows, highlights, smoothstep(0.0, 1.0, l));
+    c = mix(vec3(luma(c)), c, saturation);
+    c = clamp(c, 0.0, 1.0);
+    return mix(c, c * c * (3.0 - 2.0 * c), contrast);
+}
+
+vec3 lutFile(vec3 c)
+{
+    float n = lutSize.y;
+    float b = clamp(c.b, 0.0, 1.0) * (n - 1.0);
+    float b0 = floor(b), b1 = min(b0 + 1.0, n - 1.0);
+    float y = (clamp(c.g, 0.0, 1.0) * (n - 1.0) + 0.5) / lutSize.y;
+    float x = clamp(c.r, 0.0, 1.0) * (n - 1.0) + 0.5;
+    vec3 c0 = texture(texture2, vec2((b0 * n + x) / lutSize.x, y)).rgb;
+    vec3 c1 = texture(texture2, vec2((b1 * n + x) / lutSize.x, y)).rgb;
+    return mix(c0, c1, b - b0);
+}
+
+vec3 grade(vec3 c)
+{
+    vec3 g = c;
+    if (lutMode == 1) // ALTIMIT: cool shadows, clean cyan-white highlights, a little more contrast
+        g = tone(c, vec3(0.90, 0.99, 1.10), vec3(0.98, 1.02, 1.05), 0.18, 1.04);
+    else if (lutMode == 2) // twilight: violet shadows, amber light
+        g = tone(c, vec3(0.97, 0.92, 1.10), vec3(1.08, 1.00, 0.86), 0.12, 1.06);
+    else if (lutMode == 3) // cinema: teal shadows, warm skin and light, softer colours, more contrast
+        g = tone(c, vec3(0.86, 1.00, 1.08), vec3(1.08, 1.00, 0.90), 0.28, 0.90);
+    else if (lutMode == 4 && lutSize.y > 1.0)
+        g = lutFile(c);
+    return mix(c, g, lutStrength);
 }
 
 void main()
@@ -4121,10 +4250,23 @@ void main()
         shade *= clamp(1.0 - 0.25 * dot(n * n, n * n), 0.0, 1.0);
     }
     vec3 color = fxaa == 1 ? antialiased(uv) : texture(texture0, uv).rgb;
+    if (debugView > 0)
+    {
+        float d = aoValid == 1 ? depthAt(uv) : -1.0;
+        vec3 v = d < 0.0 ? vec3(1.0, 0.0, 1.0)
+               : debugView == 1 ? vec3(fract(d * 4.0), d, d > 0.0 ? 0.0 : 1.0)
+               : debugView == 2 ? vec3(aoMode == 1 ? horizonOcclusion(uv) : occlusion(uv))
+               : debugView == 3 ? vec3(blurOf(d), focusZ > 0.0 ? 0.0 : 1.0, 0.0)
+               : vec3(hudAt(uv), maskValid == 1 ? 0.0 : 1.0, d > 0.0 ? 0.3 : 0.0);
+        finalColor = vec4(v, 1.0);
+        return;
+    }
     if (sharpen > 0.0)
         color = casSharpen(uv, color);
+    if (dof > 0.0 && aoValid == 1)
+        color = depthOfField(uv, color);
     if (aoStrength > 0.0 && aoValid == 1)
-        color *= mix(1.0, occlusion(uv), aoStrength);
+        color *= mix(1.0, aoMode == 1 ? horizonOcclusion(uv) : occlusion(uv), aoStrength);
     if (bloom > 0.0)
         color += bloomAt(uv) * bloom * 1.6;
     if (rays > 0.0)
@@ -4141,6 +4283,8 @@ void main()
         color = mix(color, color * color * (3.0 - 2.0 * color), vibrance * 0.25); // a gentle S-curve: more depth
     }
     color = min(color, vec3(1.0));
+    if (lutMode > 0 && lutStrength > 0.0)
+        color = grade(color);
     if (mode >= 1)
     {
         // A dark gap between the picture's lines.
@@ -4174,6 +4318,15 @@ void main()
         float sharpen = 0.0f; // settings video.sharpening (0..100) / 100
         float bloom = 0.0f, rays = 0.0f, vibrance = 0.0f, ao = 0.0f; // settings video.postfx_* / 100
         int uniformBloom = -1, uniformRays = -1, uniformVibrance = -1, uniformAo = -1, uniformAoValid = -1, uniformDepth = -1;
+        int uniformAoMode = -1, uniformDof = -1, uniformFocus = -1, uniformLutMode = -1, uniformLutStrength = -1,
+            uniformLut = -1, uniformLutSize = -1;
+        int aoMode = 0, lutMode = 0, uniformDebugView = -1, uniformMask = -1, uniformMaskScale = -1, uniformMaskValid = -1;
+        Texture2D maskTex{};
+        uint32_t maskSerial = 0;
+        uint32_t maskFrameW = 512, maskFrameH = 448; // frame pixels the picture shows (for the mask's scale)
+        float dof = 0.0f, lutStrength = 0.0f, focusZ = 0.0f;
+        Texture2D lutTex{};
+        bool lutTried = false;
         Texture2D depthTex{};
         uint32_t depthSerial = 0;
         std::string window = "windowed";
@@ -4313,14 +4466,22 @@ void main()
             rays = static_cast<float>(std::clamp(settings::getNumber("video", "postfx_sunrays"), 0, 100)) / 100.0f;
             vibrance = static_cast<float>(std::clamp(settings::getNumber("video", "postfx_vibrance"), 0, 100)) / 100.0f;
             ao = static_cast<float>(std::clamp(settings::getNumber("video", "postfx_ssao"), 0, 100)) / 100.0f;
-            g_ps2PostfxDepthWanted.store(ao > 0.0f, std::memory_order_relaxed);
+            aoMode = settings::get("video", "postfx_ao_mode") == "gtao" ? 1 : 0;
+            dof = static_cast<float>(std::clamp(settings::getNumber("video", "postfx_dof"), 0, 100)) / 100.0f;
+            {
+                const std::string look = settings::get("video", "postfx_lut");
+                lutMode = look == "altimit" ? 1 : look == "crepusculo" ? 2 : look == "cinema" ? 3 : look == "arquivo" ? 4 : 0;
+            }
+            lutStrength = static_cast<float>(std::clamp(settings::getNumber("video", "postfx_lut_strength"), 0, 100)) / 100.0f;
+            g_ps2PostfxDepthWanted.store(ao > 0.0f || dof > 0.0f, std::memory_order_relaxed);
+            ps2x::hud::setMaskWanted(ao > 0.0f || dof > 0.0f);
         }
 
         // Draws the frame, through the filter shader when a filter or FXAA is on.
         void drawFrame(const Texture2D &frameTex, const Rectangle &src, const Rectangle &dst)
         {
             const bool filtered = shaderMode != 0 || antialias || sharpen > 0.0f || bloom > 0.0f || rays > 0.0f ||
-                                  vibrance > 0.0f || ao > 0.0f;
+                                  vibrance > 0.0f || ao > 0.0f || dof > 0.0f || (lutMode > 0 && lutStrength > 0.0f);
 #if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
             if (filtered && !shaderTried)
             {
@@ -4340,6 +4501,17 @@ void main()
                 uniformAo = GetShaderLocation(shader, "aoStrength");
                 uniformAoValid = GetShaderLocation(shader, "aoValid");
                 uniformDepth = GetShaderLocation(shader, "texture1");
+                uniformAoMode = GetShaderLocation(shader, "aoMode");
+                uniformDof = GetShaderLocation(shader, "dof");
+                uniformFocus = GetShaderLocation(shader, "focusZ");
+                uniformLutMode = GetShaderLocation(shader, "lutMode");
+                uniformLutStrength = GetShaderLocation(shader, "lutStrength");
+                uniformLut = GetShaderLocation(shader, "texture2");
+                uniformLutSize = GetShaderLocation(shader, "lutSize");
+                uniformDebugView = GetShaderLocation(shader, "debugView");
+                uniformMask = GetShaderLocation(shader, "texture3");
+                uniformMaskScale = GetShaderLocation(shader, "maskScale");
+                uniformMaskValid = GetShaderLocation(shader, "maskValid");
             }
             if (filtered && IsShaderValid(shader))
             {
@@ -4360,7 +4532,7 @@ void main()
                 SetShaderValue(shader, uniformVibrance, &vibrance, SHADER_UNIFORM_FLOAT);
                 SetShaderValue(shader, uniformAo, &ao, SHADER_UNIFORM_FLOAT);
                 int aoValid = 0;
-                if (ao > 0.0f)
+                if (ao > 0.0f || dof > 0.0f)
                 {
                     // The renderer's latest depth picture (ps2PostfxTakeDepth), uploaded when it changed.
                     uint32_t w = 0, h = 0;
@@ -4374,20 +4546,127 @@ void main()
                             Image img{s_depth.data(), static_cast<int>(w), static_cast<int>(h), 1,
                                       PIXELFORMAT_UNCOMPRESSED_R32};
                             depthTex = LoadTextureFromImage(img);
-                            SetTextureFilter(depthTex, TEXTURE_FILTER_POINT);
+                            SetTextureFilter(depthTex, TEXTURE_FILTER_BILINEAR); // half resolution: smooth slopes
                         }
                         else
                             UpdateTexture(depthTex, s_depth.data());
+                        // Depth of field focuses on what is in the middle of the picture (the character, what the camera
+                        // looks at): the median depth there, eased over a few frames so the focus does not jump.
+                        double sum = 0.0;
+                        uint32_t count = 0;
+                        const float *z = reinterpret_cast<const float *>(s_depth.data());
+                        static std::vector<float> s_centre;
+                        s_centre.clear();
+                        for (uint32_t y = h * 35u / 100u; y < h * 70u / 100u; y += 2)
+                            for (uint32_t x = w * 35u / 100u; x < w * 65u / 100u; x += 2)
+                                if (z[size_t(y) * w + x] > 0.0f)
+                                    s_centre.push_back(z[size_t(y) * w + x]);
+                        if (!s_centre.empty())
+                        {
+                            std::nth_element(s_centre.begin(), s_centre.begin() + s_centre.size() / 2, s_centre.end());
+                            sum = s_centre[s_centre.size() / 2];
+                            count = 1;
+                        }
+                        {
+                            static int s_logged = 0;
+                            if (std::getenv("PS2X_POSTFX_SHOW") && (s_logged++ % 300) == 0)
+                            {
+                                float mn = 1e9f, mx = -1e9f;
+                                size_t nz = 0;
+                                for (size_t i = 0; i < size_t(w) * h; ++i)
+                                {
+                                    mn = std::min(mn, z[i]);
+                                    mx = std::max(mx, z[i]);
+                                    nz += z[i] > 0.0f;
+                                }
+                                std::fprintf(stderr, "[postfx] depth %ux%u min %g max %g nonzero %zu centre %u tex %u\n", w, h, mn, mx,
+                                             nz, count, depthTex.id);
+                            }
+                        }
+                        if (count > 0)
+                        {
+                            const float target = static_cast<float>(sum / count);
+                            focusZ = focusZ > 0.0f ? focusZ + (target - focusZ) * 0.2f : target;
+                        }
                     }
                     if (depthTex.id != 0)
                     {
                         aoValid = 1;
                         // The depth picture covers the frame texture's picture (same picture corner as uv / pictureUv).
-                        SetShaderValueTexture(shader, uniformDepth, depthTex);
+                        // (bound after BeginShaderMode, below)
                     }
                 }
                 SetShaderValue(shader, uniformAoValid, &aoValid, SHADER_UNIFORM_INT);
+                // The HUD mask (ps2x::hud::takeMask): cells of 4 x 4 frame pixels; the picture is the frame texture's
+                // src rectangle, whose size in frame pixels is the depth picture's size x 2 (half resolution).
+                int maskValid = 0;
+                if (aoValid == 1)
+                {
+                    uint32_t mw = 0, mh = 0;
+                    static std::vector<uint8_t> s_mask;
+                    if (ps2x::hud::takeMask(maskSerial, s_mask, mw, mh))
+                    {
+                        for (uint8_t &v : s_mask)
+                            v = v ? 255 : 0;
+                        if (maskTex.id == 0)
+                        {
+                            Image img{s_mask.data(), static_cast<int>(mw), static_cast<int>(mh), 1, PIXELFORMAT_UNCOMPRESSED_GRAYSCALE};
+                            maskTex = LoadTextureFromImage(img);
+                            SetTextureFilter(maskTex, TEXTURE_FILTER_POINT);
+                        }
+                        else
+                            UpdateTexture(maskTex, s_mask.data());
+                    }
+                    if (maskTex.id != 0 && depthTex.id != 0)
+                    {
+                        maskValid = 1;
+                        const float scale[2] = {static_cast<float>(depthTex.width * 2) / (4.0f * maskTex.width),
+                                                static_cast<float>(depthTex.height * 2) / (4.0f * maskTex.height)};
+                        SetShaderValue(shader, uniformMaskScale, scale, SHADER_UNIFORM_VEC2);
+                    }
+                }
+                SetShaderValue(shader, uniformMaskValid, &maskValid, SHADER_UNIFORM_INT);
+                SetShaderValue(shader, uniformAoMode, &aoMode, SHADER_UNIFORM_INT);
+                {
+                    static const int s_debugView = []() {
+                        const char *v = std::getenv("PS2X_POSTFX_SHOW");
+                        const std::string m = v ? v : "";
+                        return m == "depth" ? 1 : m == "ao" ? 2 : m == "dof" ? 3 : m == "hud" ? 4 : 0; }();
+                    SetShaderValue(shader, uniformDebugView, &s_debugView, SHADER_UNIFORM_INT);
+                }
+                SetShaderValue(shader, uniformDof, &dof, SHADER_UNIFORM_FLOAT);
+                SetShaderValue(shader, uniformFocus, &focusZ, SHADER_UNIFORM_FLOAT);
+                // A LUT file (lutMode 4): lut.png next to the game, or PS2X_LUT_FILE; a strip of N tiles of N x N.
+                if (lutMode == 4 && !lutTried)
+                {
+                    lutTried = true;
+                    const char *env = std::getenv("PS2X_LUT_FILE");
+                    const std::string path = env && *env ? env : (ps2x::settings::filePath().parent_path() / "lut.png").string();
+                    lutTex = LoadTexture(path.c_str());
+                    if (lutTex.id != 0 && lutTex.width != lutTex.height * lutTex.height)
+                    {
+                        std::cerr << "[video] " << path << " is not a LUT strip (width must be height x height)" << std::endl;
+                        UnloadTexture(lutTex);
+                        lutTex = Texture2D{};
+                    }
+                    else if (lutTex.id != 0)
+                        SetTextureFilter(lutTex, TEXTURE_FILTER_BILINEAR);
+                }
+                const int lutUsed = (lutMode == 4 && lutTex.id == 0) ? 0 : lutMode;
+                const float lutDims[2] = {static_cast<float>(lutTex.width), static_cast<float>(lutTex.height)};
+                SetShaderValue(shader, uniformLutMode, &lutUsed, SHADER_UNIFORM_INT);
+                SetShaderValue(shader, uniformLutStrength, &lutStrength, SHADER_UNIFORM_FLOAT);
+                SetShaderValue(shader, uniformLutSize, lutDims, SHADER_UNIFORM_VEC2);
+
                 BeginShaderMode(shader);
+                // LOCAL PATCH: extra textures only after BeginShaderMode: switching shaders draws raylib's pending batch,
+                // which forgets the extra texture units bound before (the depth picture never reached the shader).
+                if (aoValid == 1)
+                    SetShaderValueTexture(shader, uniformDepth, depthTex);
+                if (maskValid == 1)
+                    SetShaderValueTexture(shader, uniformMask, maskTex);
+                if (lutTex.id != 0)
+                    SetShaderValueTexture(shader, uniformLut, lutTex);
                 DrawTexturePro(frameTex, src, dst, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
                 EndShaderMode();
                 return;
@@ -4709,6 +4988,28 @@ void PS2Runtime::run()
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
+        }
+        // LOCAL PATCH: PS2X_WINDOW_SHOT_DIR saves the window as shown (post effects included) at the vsyncs the frame
+        // dump uses (PS2X_FRAME_DUMP_FROM / _INTERVAL / _MAX), as win_t<vsync>.png: the frame dumps are taken before the
+        // window's shader.
+        {
+            static const char *s_shotDir = std::getenv("PS2X_WINDOW_SHOT_DIR");
+            if (s_shotDir && *s_shotDir && m_eeScheduler)
+            {
+                static uint64_t s_next = []() { const char *v = std::getenv("PS2X_FRAME_DUMP_FROM"); return v ? std::strtoull(v, nullptr, 10) : 0ull; }();
+                static const uint64_t s_step = []() { const char *v = std::getenv("PS2X_FRAME_DUMP_INTERVAL"); return std::max<uint64_t>(1, v ? std::strtoull(v, nullptr, 10) : 1ull); }();
+                static int s_left = []() { const char *v = std::getenv("PS2X_FRAME_DUMP_MAX"); return v ? std::atoi(v) : 16; }();
+                const uint64_t tick = m_eeScheduler->currentVSyncTick();
+                if (s_left > 0 && tick >= s_next)
+                {
+                    Image shot = LoadImageFromScreen();
+                    const std::string file = std::string(s_shotDir) + "/win_t" + std::to_string(s_next) + ".png";
+                    ExportImage(shot, file.c_str());
+                    UnloadImage(shot);
+                    s_next += s_step;
+                    --s_left;
+                }
+            }
         }
         EndDrawing();
         ps2_stubs::padSampleHostInput(); // LOCAL PATCH: quick taps between the game's pad reads

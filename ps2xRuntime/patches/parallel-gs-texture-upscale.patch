@@ -1,5 +1,5 @@
 diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
-index ea00016..5087845 100644
+index ea00016..1778395 100644
 --- a/gs/gs_interface.cpp
 +++ b/gs/gs_interface.cpp
 @@ -5,10 +5,14 @@
@@ -94,7 +94,39 @@ index ea00016..5087845 100644
  		if (info.info.arrayed)
  			render_pass.tex_infos_has_super_samples = true;
  
-@@ -2697,8 +2728,16 @@ void GSInterface::drawing_kick_append()
+@@ -2680,6 +2711,31 @@ void GSInterface::drawing_kick_append()
+ 
+ 	drawing_kick_update_state(feedback_mode, uv_bb, bb);
+ 
++	// LOCAL PATCH (ps2recomp): PS2X_HD_UVLOG=<key>[,<key>...] prints each distinct texel rectangle the game draws from
++	// those HD textures and the screen size it is drawn at, so an atlas can be upscaled sprite by sprite.
++	if (prim.desc.TME)
++	{
++		static const std::string uvlog = [] { const char *e = getenv("PS2X_HD_UVLOG"); return std::string(e ? e : ""); }();
++		if (!uvlog.empty())
++		{
++			const uint64_t key = hd_key_for(uint32_t(ctx.tex0.desc.TBP0), uint32_t(ctx.tex0.desc.PSM));
++			char hex[17];
++			snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)key);
++			if (key && (uvlog == "all" || uvlog.find(hex) != std::string::npos))
++			{
++				ivec4 rect = {};
++				compute_uv_bb<quad, num_vertices, false>(attr, ctx, prim.desc, rect, nullptr, nullptr);
++				static std::unordered_set<std::string> seen;
++				char line[160];
++				snprintf(line, sizeof(line), "[uv] %s %d %d %d %d %d %d %u %u", hex, rect.x, rect.y, rect.z, rect.w,
++				         bb.z - bb.x + 1, bb.w - bb.y + 1, unsigned(quad),
++				         unsigned(ctx.tex1.desc.MMAG));
++				if (seen.insert(line).second)
++					fprintf(stderr, "%s\n", line);
++			}
++		}
++	}
++
+ 	auto &fb_instance = render_pass.instances[render_pass.current_instance];
+ 
+ 	const auto &prim_state = state_tracker.prim_template;
+@@ -2697,8 +2753,16 @@ void GSInterface::drawing_kick_append()
  	{
  		prim_attr.state |= 1u << STATE_BIT_PARALLELOGRAM;
  		prim_attr.state |= 1u << STATE_BIT_SPRITE;
@@ -113,7 +145,24 @@ index ea00016..5087845 100644
  		prim_attr.state &= ~(1u << STATE_BIT_MULTISAMPLE);
  	}
  	else if (is_line)
-@@ -2986,6 +3025,53 @@ void GSInterface::check_pending_transfer()
+@@ -2815,12 +2879,16 @@ void GSInterface::drawing_kick_append()
+ 		auto fb_rect = compute_fb_rect();
+ 		fb_rect.write_mask &= fb_instance.color_write_mask;
+ 		tracker.mark_fb_write(fb_rect);
++		hd_forget(fb_rect); // LOCAL PATCH (ps2recomp): drawn over, no longer the uploaded image
+ 
+ 		if (fb_instance.z_sensitive)
+ 		{
+ 			auto z_rect = compute_z_rect();
+ 			if (fb_instance.z_write)
++			{
+ 				tracker.mark_fb_write(z_rect);
++				hd_forget(z_rect);
++			}
+ 			else
+ 				tracker.mark_fb_read(z_rect);
+ 		}
+@@ -2986,6 +3054,79 @@ void GSInterface::check_pending_transfer()
  	}
  }
  
@@ -136,6 +185,28 @@ index ea00016..5087845 100644
 +	                        (uint32_t(transfer_state.copy.bitbltbuf.desc.DPSM) << 24);
 +}
 +
++// The GS drew or copied over these pages: an upload that started there no longer describes what is in memory, so a
++// texture read from there (a reflection or a screen grab rendered where a texture once was) is not replaced. At 1x
++// such render targets are sampled like ordinary textures and got the old image, which broke whole scenes.
++void GSInterface::hd_forget(const PageRect &rect)
++{
++	if (hd_upload_hashes.empty())
++		return;
++	constexpr uint32_t pages = 512; // 4 MiB of VRAM in 8 KiB pages
++	auto erase = [&](uint32_t first_block, uint32_t end_block) {
++		hd_upload_hashes.erase(hd_upload_hashes.lower_bound(first_block), hd_upload_hashes.lower_bound(end_block));
++		hd_upload_shapes.erase(hd_upload_shapes.lower_bound(first_block), hd_upload_shapes.lower_bound(end_block));
++	};
++	for (uint32_t y = 0; y < std::max<uint32_t>(rect.page_height, 1u); y++)
++	{
++		const uint32_t first = (rect.base_page + y * rect.page_stride) % pages;
++		const uint32_t end = first + std::max<uint32_t>(rect.page_width, 1u);
++		erase(first * PGS_BLOCKS_PER_PAGE, std::min(end, pages) * PGS_BLOCKS_PER_PAGE);
++		if (end > pages)
++			erase(0, (end - pages) * PGS_BLOCKS_PER_PAGE);
++	}
++}
++
 +// The upload behind an image made at run time (hd_dynamic.hpp): only for a texture of exactly that upload's size and
 +// format. A larger texture at the same address (a font atlas around a text page, say) is not that image.
 +uint64_t GSInterface::hd_texture_upload(const TextureDescriptor &desc) const
@@ -151,11 +222,15 @@ index ea00016..5087845 100644
 +
 +uint64_t GSInterface::hd_texture_key(const TextureDescriptor &desc) const
 +{
-+	auto tex = hd_upload_hashes.find(uint32_t(desc.tex0.desc.TBP0));
++	return hd_key_for(uint32_t(desc.tex0.desc.TBP0), uint32_t(desc.tex0.desc.PSM));
++}
++
++uint64_t GSInterface::hd_key_for(uint32_t tbp0, uint32_t psm) const
++{
++	auto tex = hd_upload_hashes.find(tbp0);
 +	if (tex == hd_upload_hashes.end())
 +		return 0;
 +	uint64_t key = tex->second;
-+	const uint32_t psm = uint32_t(desc.tex0.desc.PSM);
 +	if (psm == PSMT8 || psm == PSMT4 || psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH)
 +	{
 +		if (hd_current_clut)
@@ -167,7 +242,7 @@ index ea00016..5087845 100644
  void GSInterface::flush_pending_transfer(bool keep_alive)
  {
  	if (transfer_state.host_to_local_active &&
-@@ -3014,6 +3100,8 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
+@@ -3014,6 +3155,8 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
  		transfer_state.copy.host_data_size = transfer_state.host_to_local_payload.size() * sizeof(uint64_t);
  		transfer_state.copy.host_data_size_offset = transfer_state.last_flushed_qwords * sizeof(uint64_t);
  		transfer_state.copy.host_data_size_required = transfer_state.required_qwords * sizeof(uint64_t);
@@ -176,7 +251,15 @@ index ea00016..5087845 100644
  
  		// This is an arbitrarily chosen value to deal with known problematic games.
  		constexpr uint32_t CopyCacheHazardLimit = 400;
-@@ -4264,6 +4352,37 @@ const void *GSInterface::map_vram_read(size_t offset, size_t size)
+@@ -3205,6 +3348,7 @@ void GSInterface::init_transfer()
+ 		                                  transfer_state.copy.bitbltbuf.desc.SPSM);
+ 
+ 		transfer_state.copy.needs_shadow_vram = tracker.mark_transfer_copy(dst_rect, src_rect);
++		hd_forget(dst_rect); // LOCAL PATCH (ps2recomp): copied over inside VRAM, no longer the uploaded image
+ 		tracker.invalidate_texture_cache(render_pass.clut_instance);
+ 		renderer.copy_vram(transfer_state.copy, dst_rect);
+ 		invalidate_promoted_backbuffer(transfer_state.copy.bitbltbuf.desc.DBP / PGS_BLOCKS_PER_PAGE);
+@@ -4264,6 +4408,37 @@ const void *GSInterface::map_vram_read(size_t offset, size_t size)
  	return static_cast<const uint8_t *>(renderer.begin_host_vram_access()) + offset;
  }
  
@@ -214,16 +297,17 @@ index ea00016..5087845 100644
  void GSInterface::flush()
  {
  	flush_pending_transfer(true);
-@@ -4445,6 +4564,7 @@ void GSInterface::set_debug_mode(const DebugMode &mode)
+@@ -4445,6 +4620,8 @@ void GSInterface::set_debug_mode(const DebugMode &mode)
  void GSInterface::set_hacks(const Hacks &hacks_)
  {
  	hacks = hacks_;
 +	renderer.set_texture_upscale(hacks.texture_upscale);
++	renderer.set_anisotropic(hacks.anisotropic, hacks.anisotropic_split);
  
  	if (!hacks.backbuffer_promotion)
  	{
 diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
-index 9f05da8..bb960c4 100644
+index 9f05da8..815283c 100644
 --- a/gs/gs_interface.hpp
 +++ b/gs/gs_interface.hpp
 @@ -13,6 +13,7 @@
@@ -234,7 +318,7 @@ index 9f05da8..bb960c4 100644
  #include <type_traits>
  
  namespace ParallelGS
-@@ -234,6 +235,10 @@ struct Hacks
+@@ -234,6 +235,16 @@ struct Hacks
  	// Can squeeze out more performance on lower powered devices in some cases
  	// where games abuse the GS's fill rate for e.g. ridiculously expensive fogging effects.
  	bool allow_blend_demote = false;
@@ -242,10 +326,16 @@ index 9f05da8..bb960c4 100644
 +	// LOCAL PATCH (ps2recomp): magnify ordinary textures (2D art, fonts, model textures) by this factor (1, 2 or 4) with
 +	// an edge-directed filter when they are uploaded, so the game's own magnification starts from smooth outlines.
 +	uint32_t texture_upscale = 1;
++
++	// LOCAL PATCH (ps2recomp): anisotropic filtering, most taps along a surface seen at an angle (1 = off, 2..16).
++	// The level is then chosen from the screen footprint instead of the PS2's distance-only formula.
++	uint32_t anisotropic = 1;
++	// Comparison aid: the filter only on the right of the frame buffer (x >= 256).
++	bool anisotropic_split = false;
  };
  
  class SignalInterface
-@@ -281,6 +286,10 @@ public:
+@@ -281,6 +292,10 @@ public:
  	void *map_vram_write(size_t offset, size_t size);
  	void end_vram_write(size_t offset, size_t size);
  	const void *map_vram_read(size_t offset, size_t size);
@@ -256,7 +346,17 @@ index 9f05da8..bb960c4 100644
  
  	void flush();
  
-@@ -340,6 +349,16 @@ private:
+@@ -303,6 +318,9 @@ public:
+ 
+ 	void read_transfer_fifo(void *data, uint32_t num_128b_words);
+ 
++	// LOCAL PATCH (ps2recomp): the HD replacement key a texture at TBP0 in this format would get now (0: none).
++	uint64_t hd_key_for(uint32_t tbp0, uint32_t psm) const;
++
+ private:
+ 	friend class PageTracker;
+ 	void flush(PageTrackerFlushFlags flags, FlushReason reason);
+@@ -340,6 +358,17 @@ private:
  		uint32_t fifo_readback_128b_size = 0;
  	} transfer_state;
  
@@ -267,6 +367,7 @@ index 9f05da8..bb960c4 100644
 +	uint64_t hd_current_clut = 0;
 +	uint32_t hd_current_cbp = 0;
 +	void hd_note_upload();
++	void hd_forget(const PageRect &rect);
 +	uint64_t hd_texture_key(const TextureDescriptor &desc) const;
 +	uint64_t hd_texture_upload(const TextureDescriptor &desc) const;
 +
@@ -274,7 +375,7 @@ index 9f05da8..bb960c4 100644
  	void check_pending_transfer();
  	void init_transfer();
 diff --git a/gs/gs_renderer.cpp b/gs/gs_renderer.cpp
-index dbe032d..c326403 100644
+index dbe032d..1734b91 100644
 --- a/gs/gs_renderer.cpp
 +++ b/gs/gs_renderer.cpp
 @@ -10,6 +10,12 @@
@@ -326,7 +427,7 @@ index dbe032d..c326403 100644
  	if (Util::is_pow2(image->get_width()) && Util::is_pow2(image->get_height()) &&
  	    image->get_width() <= 1024 && image->get_height() <= 1024)
  	{
-@@ -1353,7 +1381,153 @@ Vulkan::ImageHandle GSRenderer::copy_cached_texture(const Vulkan::Image &img, co
+@@ -1353,7 +1381,192 @@ Vulkan::ImageHandle GSRenderer::copy_cached_texture(const Vulkan::Image &img, co
  	return copy_img;
  }
  
@@ -347,10 +448,37 @@ index dbe032d..c326403 100644
 +	bool scanned = false;
 +	std::unordered_map<uint64_t, std::string> files;
 +	std::unordered_map<uint64_t, std::unique_ptr<HdImage>> loaded;
++	// Decoded files are kept up to PS2X_HD_CPU_MB (default 1024), least recently used out: a full pack is many GiB.
++	std::list<uint64_t> lru;
++	std::unordered_map<uint64_t, std::list<uint64_t>::iterator> lru_pos;
++	size_t bytes = 0, budget = 0;
++
++	void touch(uint64_t key)
++	{
++		auto it = lru_pos.find(key);
++		if (it != lru_pos.end())
++			lru.splice(lru.end(), lru, it->second);
++		else
++			lru_pos[key] = lru.insert(lru.end(), key);
++		while (bytes > budget && lru.size() > 1 && lru.front() != key)
++		{
++			const uint64_t old = lru.front();
++			lru.pop_front();
++			lru_pos.erase(old);
++			auto img = loaded.find(old);
++			if (img != loaded.end())
++			{
++				bytes -= img->second->rgba.size();
++				loaded.erase(img);
++			}
++		}
++	}
 +
 +	void scan()
 +	{
 +		scanned = true;
++		const char *mb = getenv("PS2X_HD_CPU_MB");
++		budget = size_t(mb && atoi(mb) > 0 ? atoi(mb) : 1024) << 20;
 +		const char *env = getenv("PS2X_HD_TEXTURES");
 +		if (!env || !*env)
 +			return;
@@ -407,12 +535,16 @@ index dbe032d..c326403 100644
 +				stbi_image_free(pixels);
 +				for (size_t i = 3; i < slot->rgba.size(); i += 4)
 +					slot->rgba[i] = uint8_t((uint32_t(slot->rgba[i]) * 128u + 127u) / 255u);
++				bytes += slot->rgba.size();
 +				fprintf(stderr, "[hd] loaded %s (%dx%d)\n", it->second.c_str(), w, h);
 +			}
 +			else
 +				fprintf(stderr, "[hd] cannot read %s\n", it->second.c_str());
 +		}
-+		return slot->width ? slot.get() : nullptr;
++		if (!slot->width)
++			return nullptr;
++		touch(key);
++		return loaded[key].get();
 +	}
 +};
 +
@@ -472,6 +604,14 @@ index dbe032d..c326403 100644
 +	return generator ? generator() : nullptr;
 +}
 +
++void GSRenderer::set_anisotropic(uint32_t taps, bool split)
++{
++	uint32_t log2_taps = taps >= 16 ? 4 : taps >= 8 ? 3 : taps >= 4 ? 2 : taps >= 2 ? 1 : 0;
++	aniso_flags = log2_taps << VARIANT_FLAG_ANISO_OFFSET;
++	if (log2_taps && split)
++		aniso_flags |= VARIANT_FLAG_ANISO_SPLIT_BIT;
++}
++
 +void GSRenderer::set_texture_upscale(uint32_t factor)
 +{
 +	texture_upscale = factor >= 4 ? 4 : factor >= 2 ? 2 : 1;
@@ -481,7 +621,7 @@ index dbe032d..c326403 100644
  {
  	if (!device)
  		return {};
-@@ -1423,7 +1597,183 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
+@@ -1423,7 +1636,214 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
  	barrier.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
  
  	post_image_barriers.push_back(barrier);
@@ -497,9 +637,9 @@ index dbe032d..c326403 100644
 +	                                            (uint64_t(desc.rect.width) << 32) | (uint64_t(desc.rect.height) << 48)) *
 +	                                           0x9e3779b97f4a7c15ull) ^
 +	                            ((uint64_t(desc.tex0.desc.TW) | (uint64_t(desc.tex0.desc.TH) << 8) |
-+	                              (uint64_t(desc.tex0.desc.PSM) << 16) | (uint64_t(desc.hd_upload != 0) << 24)) *
++	                              (uint64_t(desc.tex0.desc.PSM) << 16) | (uint64_t(desc.hd_upload != 0) << 24) | (uint64_t(desc.rect.levels) << 25)) *
 +	                             0xbf58476d1ce4e5b9ull);
-+	if (desc.hd_key && desc.rect.levels == 1 && desc.samples <= 1)
++	if (desc.hd_key && desc.samples <= 1)
 +	{
 +		auto cached = hd_gpu_images.find(hd_gpu_key);
 +		if (cached != hd_gpu_images.end())
@@ -509,9 +649,12 @@ index dbe032d..c326403 100644
 +			auto lru = hd_dynamic_lru_pos.find(hd_gpu_key);
 +			if (lru != hd_dynamic_lru_pos.end())
 +				hd_dynamic_lru.splice(hd_dynamic_lru.end(), hd_dynamic_lru, lru->second);
++			auto flru = hd_file_lru_pos.find(hd_gpu_key);
++			if (flru != hd_file_lru_pos.end())
++				hd_file_lru.splice(hd_file_lru.end(), hd_file_lru, flru->second.first);
 +		}
 +	}
-+	if (!hd_cached && desc.hd_key && desc.rect.levels == 1 && desc.samples <= 1)
++	if (!hd_cached && desc.hd_key && desc.samples <= 1)
 +	{
 +		// A PS2X_HD_TEXTURES file, else an image a generator makes for this upload (hd_dynamic.hpp).
 +		const HdImage *hd_file = hd_library().find(desc.hd_key);
@@ -543,7 +686,12 @@ index dbe032d..c326403 100644
 +				hd_pixels = device->create_buffer(binfo, crop.data());
 +
 +				Vulkan::ImageCreateInfo info = Vulkan::ImageCreateInfo::immutable_2d_image(out_w, out_h, VK_FORMAT_R8G8B8A8_UNORM);
++				// A mipmapped texture gets as many levels as the game's, each made from the HD image (flush_cache_upload):
++				// the shader picks the PS2 level by index and addresses it in normalised coordinates, so level N is the
++				// game's level N at the HD scale.
 +				info.levels = 1;
++				while (info.levels < desc.rect.levels && (out_w >> info.levels) && (out_h >> info.levels))
++					info.levels++;
 +				info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 +				info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
 +				             VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -559,6 +707,29 @@ index dbe032d..c326403 100644
 +				{
 +					hd_gpu_images[hd_gpu_key] = upscaled;
 +					hd_gpu_image_set.insert(upscaled.get());
++					if (!hd_made)
++					{
++						static const size_t budget = [] {
++							const char *mb = getenv("PS2X_HD_GPU_MB");
++							return size_t(mb && atoi(mb) > 0 ? atoi(mb) : 2048) << 20;
++						}();
++						const size_t size = crop.size();
++						hd_file_lru_pos[hd_gpu_key] = { hd_file_lru.insert(hd_file_lru.end(), hd_gpu_key), size };
++						hd_file_bytes += size;
++						while (hd_file_bytes > budget && hd_file_lru.size() > 1)
++						{
++							const uint64_t old = hd_file_lru.front();
++							hd_file_lru.pop_front();
++							hd_file_bytes -= hd_file_lru_pos[old].second;
++							hd_file_lru_pos.erase(old);
++							auto it = hd_gpu_images.find(old);
++							if (it != hd_gpu_images.end())
++							{
++								hd_gpu_image_set.erase(it->second.get());
++								hd_gpu_images.erase(it);
++							}
++						}
++					}
 +					if (hd_made)
 +					{
 +						constexpr size_t MaxDynamicImages = 160;
@@ -590,7 +761,7 @@ index dbe032d..c326403 100644
 +					pre_image_barriers.push_back(up);
 +					up.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
 +					up.newLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
-+					up.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++					up.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
 +					up.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
 +					up.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 +					up.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
@@ -666,7 +837,7 @@ index dbe032d..c326403 100644
  
  	if (enable_timestamps)
  	{
-@@ -1431,7 +1781,7 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
+@@ -1431,7 +1851,7 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
  		device->register_time_interval("CPU", std::move(start_ts), std::move(end_ts), "create-cached-texture");
  	}
  
@@ -675,7 +846,15 @@ index dbe032d..c326403 100644
  }
  
  void GSRenderer::allocate_upload_indirection(TextureAnalysis &analysis, TextureUpload &upload)
-@@ -3914,6 +4264,45 @@ void GSRenderer::flush_cache_upload()
+@@ -2647,6 +3067,7 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
+ 	if (bound_texture_has_array)
+ 		variant_flags |= VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT;
+ 
++	variant_flags |= aniso_flags; // LOCAL PATCH (ps2recomp): anisotropic filtering
+ 	cmd.set_specialization_constant(5, variant_flags);
+ 
+ 	assert(inst.sampling_rate_x_log2 <= 2);
+@@ -3914,6 +4335,74 @@ void GSRenderer::flush_cache_upload()
  	for (auto &upload : texture_uploads)
  		upload_texture(upload);
  
@@ -691,6 +870,35 @@ index dbe032d..c326403 100644
 +		region.imageExtent = { upload.upscaled->get_width(), upload.upscaled->get_height(), 1 };
 +		device->get_device_table().vkCmdCopyBufferToImage(cmd.get_command_buffer(), upload.hd_pixels->get_buffer(),
 +		                                                  upload.upscaled->get_image(), VK_IMAGE_LAYOUT_GENERAL, 1, &region);
++		// The smaller levels of a mipmapped texture: each halves the one above it.
++		const uint32_t levels = upload.upscaled->get_create_info().levels;
++		for (uint32_t level = 1; level < levels; level++)
++		{
++			VkImageMemoryBarrier2 b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
++			b.image = upload.upscaled->get_image();
++			b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++			b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++			b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++			b.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
++			b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
++			b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++			b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++			b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++			b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 1, 0, 1 };
++			VkDependencyInfo mip_dep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
++			mip_dep.imageMemoryBarrierCount = 1;
++			mip_dep.pImageMemoryBarriers = &b;
++			cmd.barrier(mip_dep);
++			const int32_t w = int32_t(upload.upscaled->get_width()), h = int32_t(upload.upscaled->get_height());
++			VkImageBlit blit = {};
++			blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1 };
++			blit.srcOffsets[1] = { std::max(w >> (level - 1), 1), std::max(h >> (level - 1), 1), 1 };
++			blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1 };
++			blit.dstOffsets[1] = { std::max(w >> level, 1), std::max(h >> level, 1), 1 };
++			device->get_device_table().vkCmdBlitImage(cmd.get_command_buffer(), upload.upscaled->get_image(),
++			                                          VK_IMAGE_LAYOUT_GENERAL, upload.upscaled->get_image(),
++			                                          VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
++		}
 +	}
 +	for (auto &upload : texture_uploads)
 +		any_upscaled = any_upscaled || (bool(upload.upscaled) && !upload.hd_pixels && !upload.hd_cached);
@@ -722,7 +930,7 @@ index dbe032d..c326403 100644
  	{
  		end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 diff --git a/gs/gs_renderer.hpp b/gs/gs_renderer.hpp
-index d9acc50..739ff09 100644
+index d9acc50..7f291d4 100644
 --- a/gs/gs_renderer.hpp
 +++ b/gs/gs_renderer.hpp
 @@ -5,6 +5,7 @@
@@ -753,7 +961,7 @@ index d9acc50..739ff09 100644
  
  	// This information is purely implied from the desc, so don't compare or hash it.
  	TexRect rect;
-@@ -262,7 +269,9 @@ public:
+@@ -262,7 +269,11 @@ public:
  	void mark_clut_read(uint32_t clut_instance);
  	void rewind_clut_instance(uint32_t index);
  
@@ -761,10 +969,12 @@ index d9acc50..739ff09 100644
 +	Vulkan::ImageHandle create_cached_texture(const TextureDescriptor &desc, bool allow_upscale = false);
 +	// LOCAL PATCH (ps2recomp): see Hacks::texture_upscale.
 +	void set_texture_upscale(uint32_t factor);
++	// LOCAL PATCH (ps2recomp): see Hacks::anisotropic.
++	void set_anisotropic(uint32_t taps, bool split);
  	// Should always be called after create_cached_texture().
  	// We'll be able to do some last minute modifications to the upload descriptor
  	// depending on the page tracker state, e.g. to enable shadow copy strategy.
-@@ -367,6 +376,12 @@ private:
+@@ -367,6 +378,12 @@ private:
  	{
  		Vulkan::ImageHandle image;
  		TextureDescriptor desc;
@@ -777,19 +987,23 @@ index d9acc50..739ff09 100644
  		Scratch scratch;
  		struct
  		{
-@@ -531,6 +546,19 @@ private:
+@@ -531,6 +548,23 @@ private:
  	FlushStats stats = {}, total_stats = {};
  	void check_flush_stats();
  	bool enable_timestamps = false;
 +	uint32_t texture_upscale = 1;
++	uint32_t aniso_flags = 0; // VARIANT_FLAG_ANISO_OFFSET bits
 +	Vulkan::Program *texture_upscale_program = nullptr;
 +	// LOCAL PATCH (ps2recomp): HD replacement images, made once per (key, rect) and kept: building them again on every
 +	// texture cache miss (crop + staging buffer + new image, up to 8 MiB) stalled the game for 300+ ms in Mac Anu.
 +	std::unordered_map<uint64_t, Vulkan::ImageHandle> hd_gpu_images;
 +	std::unordered_set<const Vulkan::Image *> hd_gpu_image_set;
 +	// Images made by a run-time generator (hd_dynamic.hpp) change with the game's text: only the most recently used
-+	// ones are kept.
++	// ones are kept. File images are kept up to a memory budget (PS2X_HD_GPU_MB, default 2048), least recently used out.
 +	std::list<uint64_t> hd_dynamic_lru;
++	std::list<uint64_t> hd_file_lru;
++	std::unordered_map<uint64_t, std::pair<std::list<uint64_t>::iterator, size_t>> hd_file_lru_pos;
++	size_t hd_file_bytes = 0;
 +public:
 +	bool is_hd_image(const Vulkan::Image *image) const { return image && hd_gpu_image_set.count(image) != 0; }
 +private:
@@ -841,6 +1055,21 @@ index 0000000..f853601
 +// Runs the generator (on the caller's thread); null when none is registered or it fails.
 +std::shared_ptr<const HdDynamicImage> hd_make_dynamic(uint64_t upload_hash);
 +}
+diff --git a/gs/shaders/data_structures.h b/gs/shaders/data_structures.h
+index 62882ab..a53b36d 100644
+--- a/gs/shaders/data_structures.h
++++ b/gs/shaders/data_structures.h
+@@ -401,6 +401,10 @@ CONSTEXPR int VARIANT_FLAG_HAS_PRIMITIVE_RANGE_BIT = 1 << 3;
+ CONSTEXPR int VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT = 1 << 4;
+ CONSTEXPR int VARIANT_FLAG_FEEDBACK_DEPTH_BIT = 1 << 5;
+ CONSTEXPR int VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT = 1 << 6;
++// LOCAL PATCH (ps2recomp): bits 7..9, log2 of the anisotropic filtering taps (0 = off).
++CONSTEXPR int VARIANT_FLAG_ANISO_OFFSET = 7;
++// LOCAL PATCH (ps2recomp): comparison aid, the anisotropic filter only right of the frame buffer's x = 256.
++CONSTEXPR int VARIANT_FLAG_ANISO_SPLIT_BIT = 1 << 10;
+ 
+ #ifdef __cplusplus
+ }
 diff --git a/gs/shaders/texture_upscale.comp b/gs/shaders/texture_upscale.comp
 new file mode 100644
 index 0000000..7ff2e6b
@@ -1406,3 +1635,99 @@ index 0000000..daf3a0f
 +	0x00000009u, 0x00000067u, 0x00000013u, 0x00000063u, 0x00000065u, 0x000500b8u, 0x00000015u, 0x00000069u,
 +	0x00000067u, 0x00000068u, 0x000200feu, 0x00000069u, 0x00010038u,
 +};
+diff --git a/gs/shaders/ubershader.comp b/gs/shaders/ubershader.comp
+index 33be934..4f46381 100644
+--- a/gs/shaders/ubershader.comp
++++ b/gs/shaders/ubershader.comp
+@@ -72,6 +72,9 @@ const bool HAS_PRIMITIVE_RANGE = (VARIANT_FLAGS & VARIANT_FLAG_HAS_PRIMITIVE_RAN
+ const bool HAS_SUPER_SAMPLE_REFERENCE = (VARIANT_FLAGS & VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT) != 0;
+ const bool FEEDBACK_READS_DEPTH = (VARIANT_FLAGS & VARIANT_FLAG_FEEDBACK_DEPTH_BIT) != 0;
+ const bool HAS_TEXTURE_ARRAY = (VARIANT_FLAGS & VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT) != 0;
++// LOCAL PATCH (ps2recomp): anisotropic filtering, log2 of the most taps along a surface seen at an angle (0 = off).
++const uint ANISO_LOG2 = (VARIANT_FLAGS >> VARIANT_FLAG_ANISO_OFFSET) & 7u;
++const bool ANISO_SPLIT = (VARIANT_FLAGS & VARIANT_FLAG_ANISO_SPLIT_BIT) != 0;
+ 
+ layout(std430, set = 0, binding = BINDING_CLUT) readonly buffer CLUT16
+ {
+@@ -1039,7 +1042,7 @@ vec4 feedback_texture(uint tex_index, uint tex2)
+ 	return vec4(color);
+ }
+ 
+-vec4 sample_texture(uint tex_word, uint filtering, vec2 uv, float q, bool perspective)
++vec4 sample_texture(uint tex_word, uint filtering, vec2 uv, float q, bool perspective, float aniso_lod)
+ {
+ 	uint tex_index = bitfieldExtract(tex_word, TEX_TEXTURE_INDEX_OFFSET, TEX_TEXTURE_INDEX_BITS);
+ 
+@@ -1090,7 +1093,20 @@ vec4 sample_texture(uint tex_word, uint filtering, vec2 uv, float q, bool perspe
+ 			LOD = float(bitfieldExtract(K, 4, 8)); // K >> 4
+ 			bilinear = LOD > 0.0 ? min_linear : mag_linear;
+ 		}
++
++		// LOCAL PATCH (ps2recomp): anisotropic filtering picks the level from the footprint's narrow side, where that is
++		// finer than the PS2's distance-only formula (far floors at a slant); where the game asks for a finer level
++		// than the footprint needs, its choice stays, so the filter never softens a texture. A fixed LOD stays too.
++		if (aniso_lod >= 0.0 && !fixed_LOD)
++		{
++			LOD = min(LOD, aniso_lod);
++			bilinear = LOD > 0.0 ? min_linear : mag_linear;
++			// Blend between levels too, so no band shows on the floor where one level gives way to the next.
++			trilinear = trilinear || min_linear;
++		}
+ 	}
++	else if (aniso_lod > 0.0)
++		bilinear = min_linear;
+ 
+ 	// LOD clamping
+ #if defined(FEEDBACK_COLOR) && FEEDBACK_COLOR
+@@ -1302,7 +1318,50 @@ vec4 compute_combined_color(
+ 		uv = spvNClamp(uv, vec2(-2047.0), vec2(2047.0));
+ 
+ 		uint tex2 = primitive_attr.data[primitive_index].tex2;
+-		vec4 sampled = sample_texture(tex, tex2, uv, stq.z, perspective);
++		vec4 sampled;
++		uint aniso_tex_index = bitfieldExtract(tex, TEX_TEXTURE_INDEX_OFFSET, TEX_TEXTURE_INDEX_BITS);
++		bool aniso = ANISO_LOG2 != 0u && perspective && !FEEDBACK && stq.z != 0.0;
++		if (ANISO_SPLIT && (tile.fb_pixel.x >> SAMPLING_RATE_DIM_LOG2) < 256)
++			aniso = false;
++		if (aniso && HAS_TEXTURE_ARRAY)
++			aniso = texture_info.data[aniso_tex_index].arrayed == 0;
++		if (aniso)
++		{
++			// LOCAL PATCH (ps2recomp): anisotropic filtering. The texture coordinates' change per pixel (sample) comes
++			// from the triangle's barycentric gradients (i and j are linear on screen); the footprint's long side gets
++			// up to 2^ANISO_LOG2 taps, each read at the level of the short side.
++			PrimitiveSetup aniso_prim = primitive_setup.data[primitive_index];
++			float pixel_step = float(1 << (PGS_RASTER_SUBSAMPLE_BITS - SAMPLING_RATE_DIM_LOG2)) * aniso_prim.inv_area;
++			vec2 di = vec2(aniso_prim.b.xy) * pixel_step; // (di/dx, di/dy)
++			vec2 dj = vec2(aniso_prim.c.xy) * pixel_step;
++			vec3 dx = stqf1.xyz * di.x + stqf2.xyz * dj.x;
++			vec3 dy = stqf1.xyz * di.y + stqf2.xyz * dj.y;
++			float inv_q2 = 1.0 / (stq.z * stq.z);
++			vec2 tex_size = texture_info.data[aniso_tex_index].sizes.xy;
++			vec2 duv_dx = (dx.xy * stq.z - stq.xy * dx.z) * inv_q2;
++			vec2 duv_dy = (dy.xy * stq.z - stq.xy * dy.z) * inv_q2;
++			float len_x = length(duv_dx * tex_size);
++			float len_y = length(duv_dy * tex_size);
++			float major = max(len_x, len_y);
++			float minor = min(len_x, len_y);
++			// Only a footprint longer than a texel needs more taps (magnified texels are already sharp).
++			float taps = clamp(ceil(major / max(minor, 1.0) - 0.05), 1.0, float(1u << ANISO_LOG2));
++			if (isnan(taps) || isinf(major))
++				taps = 1.0;
++			float lod = log2(max(major / taps, 1.0 / 1024.0));
++			lod = clamp(lod, 0.0, 15.0);
++			vec2 axis = len_x > len_y ? duv_dx : duv_dy;
++			int count = int(taps);
++			vec4 sum = vec4(0.0);
++			for (int k = 0; k < count; k++)
++			{
++				float t = (float(k) + 0.5) / taps - 0.5;
++				sum += sample_texture(tex, tex2, uv + axis * t, stq.z, perspective, lod);
++			}
++			sampled = roundEven(sum / taps);
++		}
++		else
++			sampled = sample_texture(tex, tex2, uv, stq.z, perspective, -1.0);
+ 		switch (mode)
+ 		{
+ 		case COMBINER_DECAL:

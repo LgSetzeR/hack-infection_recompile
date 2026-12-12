@@ -57,8 +57,20 @@ namespace ps2x::hud
     // LOCAL PATCH: the 2D screen is .hack's desktop: its left column, page title and taskbar go to the left edge and
     // everything else (the windows and what they hold) stays one 4:3 block in the middle.
     void desktopLayout(bool desktop);
+    // LOCAL PATCH: the 2D screen is The World's login: its copyright line stays together in the middle.
+    void loginLayout(bool login);
     // LOCAL PATCH: a movie frame was decoded at this vsync: movies stay 4:3 between bars.
     void noteMovieFrame(uint64_t tick);
+
+    // LOCAL PATCH: HUD mask for the window's post effects (depth of field and ambient occlusion must not touch the HUD,
+    // which writes no depth). The game's rule (also at 4:3), then every packet is checked while the window wants the
+    // mask; at each display swap the HUD pieces drawn into the buffer shown become a coarse mask (cells of 4 x 4 pixels).
+    void setMaskRule(const Rule &rule);
+    void setMaskWanted(bool wanted);
+    bool maskWanted();
+    void collectMask(uint8_t path, const uint8_t *data, uint32_t sizeBytes, const GsState &state);
+    // The latest mask (1 byte per cell, 1 = HUD) when it changed since `serial`.
+    bool takeMask(uint32_t &serial, std::vector<uint8_t> &out, uint32_t &width, uint32_t &height);
 
     // Returns data itself, or `scratch` holding a copy with the HUD squeezed.
     const uint8_t *apply(uint8_t path, const uint8_t *data, uint32_t sizeBytes, const GsState &state,

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -46,6 +47,9 @@ namespace ps2x::hud
             int32_t y1 = INT32_MIN;
             uint32_t fbp = 0;
             uint32_t tbp = 0;
+            uint32_t z0 = UINT32_MAX; // depth range and primitive type (for the trace and the Rule)
+            uint32_t z1 = 0;
+            uint8_t prim = 0;
             bool tme = false;
             bool hud = true;
         };
@@ -60,6 +64,7 @@ namespace ps2x::hud
             void closeRun() { open = false; }
 
             uint16_t lastY = 0;
+            uint8_t primType = 0;
             void vertex(uint32_t offset, uint16_t x, uint32_t z)
             {
                 const uint32_t ctx = (state.prmodeCont ? state.primCtxt : state.prmodeCtxt) ? 1u : 0u;
@@ -71,6 +76,7 @@ namespace ps2x::hud
                     run.fbp = state.fbp[ctx];
                     run.tbp = state.tbp[ctx];
                     run.tme = state.prmodeCont ? state.primTme : state.prmodeTme;
+                    run.prim = primType;
                     run.hud = run.tme ? run.tbp >= g_rule.minTextureBase : g_rule.untexturedHud;
                     runs.push_back(run);
                     open = true;
@@ -82,6 +88,8 @@ namespace ps2x::hud
                 run.x1 = std::max(run.x1, screenX);
                 run.y0 = std::min(run.y0, screenY);
                 run.y1 = std::max(run.y1, screenY);
+                run.z0 = std::min(run.z0, z);
+                run.z1 = std::max(run.z1, z);
                 if (z < g_rule.minZ)
                     run.hud = false;
                 vertices.push_back({offset, x, state.ofx[ctx]});
@@ -96,6 +104,7 @@ namespace ps2x::hud
                 case 0x00:   // PRIM
                     state.primCtxt = ((value >> 9) & 1u) != 0;
                     state.primTme = ((value >> 4) & 1u) != 0;
+                    primType = static_cast<uint8_t>(value & 7u);
                     closeRun();
                     break;
                 case 0x06:   // TEX0_1
@@ -273,6 +282,11 @@ namespace ps2x::hud
         Screen2D g_screen2d = Screen2D::Ui;
         std::atomic<bool> g_forceNarrowFlag{false};
         std::atomic<bool> g_desktopFlag{false};
+        std::atomic<bool> g_loginFlag{false};
+        // The World login (frame 512 x 448): the copyright line under it (the (c) mark and the text are separate
+        // pieces either side of the middle) stays together in the middle; "ver." at its right end stays right.
+        constexpr int32_t kLoginFooterTop = 410 * 16;
+        constexpr float kLoginFooterRight = 0.8f;
         // The desktop (frame 512 x 448): its left column of icons ends at x 67, the page title sits above y 64 and the
         // taskbar below y 425. Those pieces go to the left edge; the rest is centred.
         constexpr float kDesktopColumnRight = 72.0f / 512.0f;
@@ -293,6 +307,108 @@ namespace ps2x::hud
         // list): while one is up, all the UI is centred as one 4:3 block. A wide piece off to one side (the title
         // logo) keeps the edges layout.
         constexpr float kPanelCentreSlack = 0.08f;
+    }
+
+    namespace
+    {
+        // HUD mask (post effects): cells of 4 x 4 pixels over a frame up to 1024 x 512, per frame buffer being drawn.
+        constexpr uint32_t kMaskCell = 4, kMaskW = 256, kMaskH = 128;
+        Rule g_maskRule{};
+        bool g_maskRuleSet = false;
+        std::atomic<bool> g_maskWanted{false};
+        std::mutex g_maskMutex;
+        struct MaskBuffer
+        {
+            uint32_t fbp = UINT32_MAX;
+            uint32_t width = 0, height = 0; // frame pixels the HUD reached
+            std::vector<uint8_t> cells = std::vector<uint8_t>(size_t(kMaskW) * kMaskH);
+        };
+        std::array<MaskBuffer, 4> g_maskBuffers;
+        std::vector<uint8_t> g_maskShown;
+        uint32_t g_maskShownW = 0, g_maskShownH = 0, g_maskSerial = 0;
+    }
+
+    void setMaskRule(const Rule &rule)
+    {
+        g_maskRule = rule;
+        g_maskRuleSet = true;
+    }
+
+    void setMaskWanted(bool wanted)
+    {
+        g_maskWanted.store(wanted, std::memory_order_relaxed);
+    }
+
+    bool maskWanted()
+    {
+        return g_maskRuleSet && g_maskWanted.load(std::memory_order_relaxed);
+    }
+
+    void collectMask(uint8_t path, const uint8_t *data, uint32_t sizeBytes, const GsState &state)
+    {
+        if (!maskWanted() || path > 7u)
+            return;
+        if ((g_maskRule.scenePathMask >> path) & 1u)
+        {
+            const bool ctx = state.prmodeCont ? state.primCtxt : state.prmodeCtxt;
+            g_sceneTick[state.fbp[ctx ? 1 : 0] & 511u].store(state.tick + 1, std::memory_order_relaxed);
+            return;
+        }
+        if (!((g_maskRule.pathMask >> path) & 1u))
+            return;
+        thread_local std::vector<Vertex> vertices;
+        thread_local std::vector<Run> runs;
+        vertices.clear();
+        runs.clear();
+        const Rule saved = g_rule; // the walker reads g_rule (minZ, texture base) while it classifies
+        g_rule = g_maskRule;
+        Walker walker{state, vertices, runs};
+        walker.walk(data, sizeBytes);
+        g_rule = saved;
+        std::lock_guard<std::mutex> lock(g_maskMutex);
+        for (const Run &run : runs)
+        {
+            if (!run.hud || run.count == 0u || run.width == 0u || !sceneRecent(run.fbp, state.tick))
+                continue;
+            const int32_t w16 = static_cast<int32_t>(run.width) * 16;
+            if (run.x0 <= 4 * 16 && run.x1 >= w16 - 4 * 16)
+                continue; // a fade or a band across the whole frame is not HUD
+            MaskBuffer *buffer = nullptr;
+            for (MaskBuffer &b : g_maskBuffers)
+                if (b.fbp == run.fbp)
+                    buffer = &b;
+            if (!buffer)
+            {
+                buffer = &g_maskBuffers[0];
+                for (MaskBuffer &b : g_maskBuffers)
+                    if (b.fbp == UINT32_MAX)
+                    {
+                        buffer = &b;
+                        break;
+                    }
+                buffer->fbp = run.fbp;
+                std::fill(buffer->cells.begin(), buffer->cells.end(), 0);
+            }
+            buffer->width = std::max(buffer->width, run.width);
+            const int32_t x0 = std::max(run.x0 / 16, 0), x1 = std::min(run.x1 / 16, static_cast<int32_t>(kMaskW * kMaskCell) - 1);
+            const int32_t y0 = std::max(run.y0 / 16, 0), y1 = std::min(run.y1 / 16, static_cast<int32_t>(kMaskH * kMaskCell) - 1);
+            for (int32_t cy = y0 / static_cast<int32_t>(kMaskCell); cy <= y1 / static_cast<int32_t>(kMaskCell); ++cy)
+                for (int32_t cx = x0 / static_cast<int32_t>(kMaskCell); cx <= x1 / static_cast<int32_t>(kMaskCell); ++cx)
+                    buffer->cells[size_t(cy) * kMaskW + cx] = 1;
+            buffer->height = std::max<uint32_t>(buffer->height, static_cast<uint32_t>(y1 + 1));
+        }
+    }
+
+    bool takeMask(uint32_t &serial, std::vector<uint8_t> &out, uint32_t &width, uint32_t &height)
+    {
+        std::lock_guard<std::mutex> lock(g_maskMutex);
+        if (serial == g_maskSerial || g_maskShown.empty())
+            return false;
+        serial = g_maskSerial;
+        out = g_maskShown;
+        width = g_maskShownW;
+        height = g_maskShownH;
+        return true;
     }
 
     void enable(float factor, const Rule &rule)
@@ -325,6 +441,23 @@ namespace ps2x::hud
 
     void noteSwap(uint32_t displayFbp, uint64_t tick)
     {
+        if (maskWanted())
+        {
+            // The HUD drawn into the buffer now shown is the mask (the whole mask grid: the window maps it over the
+            // frame's width in cells); that buffer starts empty for its next frame.
+            std::lock_guard<std::mutex> lock(g_maskMutex);
+            g_maskShownW = kMaskW;
+            g_maskShownH = kMaskH;
+            g_maskShown.assign(size_t(kMaskW) * kMaskH, 0);
+            for (MaskBuffer &b : g_maskBuffers)
+                if (b.fbp == displayFbp)
+                {
+                    g_maskShown = b.cells;
+                    std::fill(b.cells.begin(), b.cells.end(), 0);
+                    b.width = b.height = 0;
+                }
+            ++g_maskSerial;
+        }
         if (g_layout == Layout::Off)
             return;
         g_swapTick.store(tick, std::memory_order_relaxed);
@@ -351,6 +484,11 @@ namespace ps2x::hud
         g_desktopFlag.store(desktop, std::memory_order_relaxed);
     }
 
+    void loginLayout(bool login)
+    {
+        g_loginFlag.store(login, std::memory_order_relaxed);
+    }
+
     bool pillarbox()
     {
         if (g_layout == Layout::Off)
@@ -374,22 +512,38 @@ namespace ps2x::hud
             const bool ctx = state.prmodeCont ? state.primCtxt : state.prmodeCtxt;
             g_sceneTick[state.fbp[ctx ? 1 : 0] & 511u].store(state.tick + 1, std::memory_order_relaxed);
         }
-        // PS2X_WIDESCREEN_HUD_TRACE=<first vsync>:<count>[,...]: the runs of each packet in those windows.
-        static const auto s_trace = []()
-        {
-            std::vector<std::pair<uint64_t, uint64_t>> windows;
-            const char *value = std::getenv("PS2X_WIDESCREEN_HUD_TRACE");
-            while (value && *value)
-            {
-                unsigned long long first = 0, count = 0;
-                if (std::sscanf(value, "%llu:%llu", &first, &count) == 2)
-                    windows.emplace_back(first, first + count);
-                value = std::strchr(value, ',');
-                if (value)
-                    ++value;
-            }
-            return windows;
-        }();
+        // PS2X_WIDESCREEN_HUD_TRACE=<first vsync>:<count>[,...]: the runs of each packet in those windows.
+
+        static const auto s_trace = []()
+
+        {
+
+            std::vector<std::pair<uint64_t, uint64_t>> windows;
+
+            const char *value = std::getenv("PS2X_WIDESCREEN_HUD_TRACE");
+
+            while (value && *value)
+
+            {
+
+                unsigned long long first = 0, count = 0;
+
+                if (std::sscanf(value, "%llu:%llu", &first, &count) == 2)
+
+                    windows.emplace_back(first, first + count);
+
+                value = std::strchr(value, ',');
+
+                if (value)
+
+                    ++value;
+
+            }
+
+            return windows;
+
+        }();
+
         bool traced = false;
         for (const auto &window : s_trace)
             traced = traced || (state.tick >= window.first && state.tick < window.second);
@@ -420,8 +574,9 @@ namespace ps2x::hud
             std::fprintf(stderr, "[hud] t=%llu path=%u size=%u runs=%zu:", static_cast<unsigned long long>(state.tick),
                          static_cast<uint32_t>(path), sizeBytes, runs.size());
             for (const Run &run : runs)
-                std::fprintf(stderr, " %c%u[%.0f..%.0f y%.0f..%.0f f%u t%d w%u]", run.hud ? 'H' : '-', run.count, run.x0 / 16.0f,
-                             run.x1 / 16.0f, run.y0 / 16.0f, run.y1 / 16.0f, run.fbp, run.tme ? static_cast<int>(run.tbp) : -1, run.width);
+                std::fprintf(stderr, " %c%u[%.0f..%.0f y%.0f..%.0f f%u t%d w%u p%u z%x..%x]", run.hud ? 'H' : '-', run.count, run.x0 / 16.0f,
+                             run.x1 / 16.0f, run.y0 / 16.0f, run.y1 / 16.0f, run.fbp, run.tme ? static_cast<int>(run.tbp) : -1, run.width,
+                             static_cast<unsigned>(run.prim), run.z0, run.z1);
             std::fprintf(stderr, "\n");
         }
         if (!layoutPath)
@@ -471,6 +626,9 @@ namespace ps2x::hud
             // A piece of HUD moves whole to its side of the screen.
             const float centre = (static_cast<float>(run.x0) + static_cast<float>(run.x1)) / 32.0f;
             Anchor anchor = centreAll ? Anchor::Centre : centre < g_rule.edgeSplit * w ? Anchor::Left : Anchor::Right;
+            if (screen2d && g_loginFlag.load(std::memory_order_relaxed) && run.y0 >= kLoginFooterTop &&
+                static_cast<float>(run.x1) <= kLoginFooterRight * w * 16.0f)
+                anchor = Anchor::Centre;
             if (desktop) // fixed: the column, the title and the taskbar left, the rest centred (no panel guessing)
             {
                 const bool leftHalf = centre < 0.5f * w;

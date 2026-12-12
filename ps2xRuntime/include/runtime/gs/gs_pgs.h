@@ -45,6 +45,8 @@ namespace ps2x::pgs
     void frameStats(uint64_t &produced, uint64_t &dropped, uint64_t &waiting);
     // Waits for every queued draw and copies GS local memory (sizeBytes from address 0) to dst.
     bool readVram(uint8_t *dst, uint32_t sizeBytes);
+    // After every queued packet: the HD replacement key (texturas_hd file name) of a texture at tbp0 in psm; 0 if none.
+    uint64_t hdTextureKey(uint32_t tbp0, uint32_t psm);
     // PCSX2 backend only: the bytes of the GS->EE transfer (TRXDIR=1) just issued, exactly byteCount of them.
     bool readLocalToHost(uint8_t *dst, uint32_t byteCount, uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg);
     // The EE wrote CSR.RESET (PCSX2 backend: resets its GIF parser and draw state, not graphics memory).
@@ -59,6 +61,7 @@ namespace ps2x::pgs
     inline bool takeFrame(std::vector<uint8_t> &, uint32_t &, uint32_t &, bool &) { return false; }
     inline void frameStats(uint64_t &produced, uint64_t &dropped, uint64_t &waiting) { produced = dropped = waiting = 0; }
     inline bool readVram(uint8_t *, uint32_t) { return false; }
+    inline uint64_t hdTextureKey(uint32_t, uint32_t) { return 0; }
     inline bool readLocalToHost(uint8_t *, uint32_t, uint64_t, uint64_t, uint64_t) { return false; }
     inline void resetGs() {}
     inline void shutdown() {}

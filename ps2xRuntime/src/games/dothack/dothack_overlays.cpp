@@ -293,8 +293,9 @@ namespace
             return;
         }
         g_current = kind;
-        ps2x::hud::forceNarrow(kind == 3 || kind == 2); // widescreen: the desktop and the title menus are 2D screens (ps2x::hud)
+        ps2x::hud::forceNarrow(kind == 2 || kind == 3 || kind == 4); // widescreen: the title menus, the desktop and The World login are 2D screens (ps2x::hud)
         ps2x::hud::desktopLayout(kind == 3);
+        ps2x::hud::loginLayout(kind == 4);
         std::fprintf(stderr, "[dothack] overlay %s (kind %d) active\n", name, kind);
     }
 
@@ -1687,7 +1688,7 @@ namespace
     {
         // The desktop (DESKTOP.PRG: mailer, news, board) and the title / data load menus (DEMO.PRG) are 2D screens with a few
         // 3D pieces (panels drawn through this camera, text not): they stay 4:3 whole.
-        const float factor = (t_inAnmDraw > 0 || g_current == 3 || g_current == 2) ? 1.0f : ps2xWidescreenFactor();
+        const float factor = (t_inAnmDraw > 0 || g_current == 2 || g_current == 3 || g_current == 4) ? 1.0f : ps2xWidescreenFactor();
         const uint32_t ra = GPR_U32(ctx, 31);
         const uint32_t viewClip = GPR_U32(ctx, 5), clipScreen = GPR_U32(ctx, 6);
         if (factor < 0.999f)
@@ -1885,6 +1886,14 @@ namespace
             runtime.replaceFunction(kSetFrameRate, &hookSetFrameRate);
         }
         {
+            // LOCAL PATCH: the field HUD (PATH2, Z 0) for the window's post effects, at any aspect (ps2x::hud mask).
+            {
+                ps2x::hud::Rule maskRule;
+                maskRule.pathMask = 1u << 2;
+                maskRule.scenePathMask = 0x3u;
+                maskRule.minZ = 0u;
+                ps2x::hud::setMaskRule(maskRule);
+            }
             if (ps2xWidescreenFactor() < 0.999f && !g_origSetViewScreenClip)
             {
                 g_origSetViewScreenClip = runtime.lookupFunction(kSetViewScreenClipMatrix);
@@ -1897,10 +1906,14 @@ namespace
                 }
                 std::fprintf(stderr, "[dothack] widescreen: camera width x%.3f\n", 1.0f / ps2xWidescreenFactor());
                 // Frames with a 3D scene (VU1 XGKICK, PATH1) are shown wide; 2D screens (movies, the desktop, menus)
-                // stay 4:3 between bars. The HUD over the scene is left as drawn (stretched), as with PCSX2's patch.
+                // are laid out by hud::forceNarrow. The field HUD (map, party panels, dialogue and menu windows) comes
+                // through PATH2 (VIF1 DIRECT) at Z 0, straight into the display buffer: kept in proportion
+                // (settings [video] widescreen_hud: center / edges / stretch). Render-to-texture passes on PATH2 draw
+                // into buffers without a scene and are left alone.
                 ps2x::hud::Rule rule;
-                rule.pathMask = 0u;
+                rule.pathMask = 1u << 2;
                 rule.scenePathMask = 0x3u;
+                rule.minZ = 0u;
                 ps2x::hud::enable(ps2xWidescreenFactor(), rule);
                 g_origMpegGetPicture = runtime.lookupFunction(0x00117AC0u);
                 if (g_origMpegGetPicture)

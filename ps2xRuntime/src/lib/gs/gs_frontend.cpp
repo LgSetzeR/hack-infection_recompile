@@ -25,15 +25,21 @@
 #include "runtime/gs/ps2_gs_psmt4.h"
 #include "runtime/gs/ps2_gs_psmt8.h"
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 namespace
 {
+    // Host->VRAM uploads seen per start block: a texture is looked at again once its block or palette is re-sent.
+    std::unordered_map<uint32_t, uint32_t> g_texDumpUploads;
+
+    // The texture is worth a look: its address, palette and the uploads to both not seen together yet. The file is
+    // only written if its HD key (texDumpKey) is new, so each texture the game sends is saved once.
     bool texDumpWanted(const GSTex0Reg &t, uint64_t tick)
     {
         static const char *s_dir = std::getenv("PS2X_TEX_DUMP");
         static const uint64_t s_from = std::getenv("PS2X_TEX_DUMP_FROM") ? std::strtoull(std::getenv("PS2X_TEX_DUMP_FROM"), nullptr, 10) : 0u;
-        static const size_t s_max = std::getenv("PS2X_TEX_DUMP_MAX") ? std::strtoul(std::getenv("PS2X_TEX_DUMP_MAX"), nullptr, 10) : 200u;
-        static std::set<uint64_t> s_seen;
-        if (!s_dir || tick < s_from || s_seen.size() >= s_max)
+        static std::set<std::pair<uint64_t, uint64_t>> s_seen;
+        if (!s_dir || tick < s_from)
             return false;
         if (t.psm != 0x13u && t.psm != 0x14u && t.psm != 0x00u && t.psm != 0x01u)
             return false;
@@ -42,14 +48,26 @@ namespace
         if (t.tw < 3u || t.th < 3u || t.tw > 10u || t.th > 10u)
             return false;
         const uint64_t key = uint64_t(t.tbp0) | (uint64_t(t.psm) << 14) | (uint64_t(t.cbp) << 20) | (uint64_t(t.tw) << 34) |
-                             (uint64_t(t.th) << 38) | (uint64_t(t.tbw) << 42);
-        return s_seen.insert(key).second;
+                             (uint64_t(t.th) << 38) | (uint64_t(t.tbw) << 42) | (uint64_t(t.csa) << 48);
+        const uint64_t gen = uint64_t(g_texDumpUploads[t.tbp0]) | (uint64_t(g_texDumpUploads[t.cbp]) << 32);
+        return s_seen.insert({key, gen}).second;
     }
 
-    void texDumpWrite(const uint8_t *vram, uint32_t vramSize, const GSTex0Reg &t)
+    // The texture's HD key, or 0 when it has none or is already saved (or the cap, PS2X_TEX_DUMP_MAX, is reached).
+    uint64_t texDumpKey(const GSTex0Reg &t)
+    {
+        static const size_t s_max = std::getenv("PS2X_TEX_DUMP_MAX") ? std::strtoul(std::getenv("PS2X_TEX_DUMP_MAX"), nullptr, 10) : 5000u;
+        static std::unordered_set<uint64_t> s_saved;
+        if (s_saved.size() >= s_max)
+            return 0;
+        const uint64_t key = ps2x::pgs::hdTextureKey(t.tbp0, t.psm);
+        return key && s_saved.insert(key).second ? key : 0;
+    }
+
+    // Saved as <key>_tbp.._psm.._WxH.tga: the key is the name the file needs in texturas_hd.
+    void texDumpWrite(const uint8_t *vram, uint32_t vramSize, const GSTex0Reg &t, uint64_t hdKey)
     {
         static const char *s_dir = std::getenv("PS2X_TEX_DUMP");
-        static unsigned s_n = 0;
         const uint32_t w = 1u << t.tw, h = 1u << t.th, tbw = t.tbw ? t.tbw : 1u;
         auto rd32 = [&](uint32_t byteAddr) { uint32_t v = 0; if (byteAddr + 4u <= vramSize) std::memcpy(&v, vram + byteAddr, 4); return v; };
         uint32_t clut[256] = {};
@@ -85,8 +103,8 @@ namespace
                 o[0] = uint8_t(c >> 16); o[1] = uint8_t(c >> 8); o[2] = uint8_t(c); o[3] = uint8_t(a); // TGA: B G R A
             }
         char path[512];
-        std::snprintf(path, sizeof(path), "%s/tex%04u_tbp%u_psm%x_%ux%u.tga", s_dir, s_n++, t.tbp0, t.psm, w, h);
-        std::fprintf(stderr, "[texdump] %s tbp=%u psm=%x cbp=%u size=%ux%u\n", path, t.tbp0, t.psm, t.cbp, w, h);
+        std::snprintf(path, sizeof(path), "%s/%016llx_tbp%u_psm%x_%ux%u.tga", s_dir, (unsigned long long)hdKey, t.tbp0, t.psm, w, h);
+        std::fprintf(stderr, "[texdump] %s tbp=%u psm=%x cbp=%u size=%ux%u tcc=%u\n", path, t.tbp0, t.psm, t.cbp, w, h, unsigned(t.tcc));
         if (FILE *f = std::fopen(path, "wb"))
         {
             uint8_t hdr[18] = {};
@@ -1114,7 +1132,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     if (!data || sizeBytes < 16 || !m_backend)
         return;
 
-    if (ps2x::hud::active())
+    if (ps2x::hud::active() || ps2x::hud::maskWanted())
     {
         ps2x::hud::GsState hudState;
         hudState.primCtxt = m_primRegister.ctxt;
@@ -1132,6 +1150,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
             hudState.tbp[i] = m_ctx[i].tex0.tbp0;
         }
         data = ps2x::hud::apply(GifArbiter::dispatchingPath(), data, sizeBytes, hudState, m_hudScratch);
+        ps2x::hud::collectMask(GifArbiter::dispatchingPath(), data, sizeBytes, hudState); // LOCAL PATCH: post effects
     }
 
     if (ps2x::pgs::active())
@@ -1815,10 +1834,13 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         m_backend->LoadClut(t, m_texclut);
         if (texDumpWanted(t, m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_relaxed) : 0u)) // LOCAL DEBUG
         {
-            m_backend->Flush();
-            m_backend->Sync(GSSyncReason::DebugReadback);
-            ps2x::pgs::readVram(m_localMemoryStorage, m_localMemorySize);
-            texDumpWrite(m_localMemoryStorage, m_localMemorySize, t);
+            if (const uint64_t hdKey = texDumpKey(t))
+            {
+                m_backend->Flush();
+                m_backend->Sync(GSSyncReason::DebugReadback);
+                ps2x::pgs::readVram(m_localMemoryStorage, m_localMemorySize);
+                texDumpWrite(m_localMemoryStorage, m_localMemorySize, t, hdKey);
+            }
         }
         break;
     }
@@ -1966,6 +1988,9 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     case GS_REG_TRXDIR:
     {
         m_trxdir = static_cast<uint32_t>(value & 0x3);
+        static const bool s_texDump = std::getenv("PS2X_TEX_DUMP") != nullptr; // LOCAL DEBUG
+        if (m_trxdir == 0u && s_texDump)
+            ++g_texDumpUploads[m_bitbltbuf.dbp];
 
         if (m_backend)
         {
