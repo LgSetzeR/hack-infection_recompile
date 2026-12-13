@@ -385,7 +385,7 @@ index 9f05da8..abd6383 100644
  	void check_pending_transfer();
  	void init_transfer();
 diff --git a/gs/gs_renderer.cpp b/gs/gs_renderer.cpp
-index dbe032d..5856295 100644
+index dbe032d..e0bb89a 100644
 --- a/gs/gs_renderer.cpp
 +++ b/gs/gs_renderer.cpp
 @@ -10,6 +10,12 @@
@@ -425,7 +425,52 @@ index dbe032d..5856295 100644
  
  #if defined(__clang__)
  #pragma clang diagnostic ignored "-Wformat-security"
-@@ -566,8 +589,9 @@ void GSRenderer::kick_compilation_tasks()
+@@ -465,6 +488,9 @@ void GSRenderer::kick_compilation_tasks()
+ 
+ 	// Pre-prime all potential shader variants early.
+ 	std::vector<Vulkan::DeferredPipelineCompile> tasks;
++	// LOCAL PATCH (ps2recomp): tasks behind the first `later_from` of `later` are compiled last (other sampling rates).
++	std::vector<Vulkan::DeferredPipelineCompile> later;
++	auto &this_tasks = tasks;
+ 	compilation_tasks_active = true;
+ 
+ 	{
+@@ -501,6 +527,10 @@ void GSRenderer::kick_compilation_tasks()
+ 			{ PSMCT24, PSMZ16S },
+ 			{ PSMCT32, PSMZ16S },
+ 			{ PSMCT16S, PSMZ16S },
++			// LOCAL PATCH (ps2recomp): 32-bit Z (used by this game's field passes; compiled on first draw before).
++			{ PSMCT24, PSMZ32 },
++			{ PSMCT32, PSMZ32 },
++			{ PSMCT16S, PSMZ32 },
+ 			{ PSMCT24, UINT32_MAX },
+ 			{ PSMCT32, UINT32_MAX },
+ 			{ PSMCT16S, UINT32_MAX },
+@@ -548,11 +578,22 @@ void GSRenderer::kick_compilation_tasks()
+ 				{
+ 					for (auto &rates : sampling_rates)
+ 					{
++						// LOCAL PATCH (ps2recomp): the rates draws will use go first, the others to the end of the queue.
++						const bool used_rate = (rates.sample_x == 0 && rates.sample_y == 0) ||
++						                       precompile_rate_x == ~0u ||
++						                       (rates.sample_x == precompile_rate_x && rates.sample_y == precompile_rate_y);
++						auto &tasks = used_rate ? this_tasks : later;
+ 						for (auto &feedback : feedbacks)
+ 						{
+ 							if ((flags & VARIANT_FLAG_FEEDBACK_BIT) != 0)
+ 							{
+-								if (swizzle_compat_key(feedback.feedback_psm) != swizzle_compat_key(format.color_psm))
++								// LOCAL PATCH (ps2recomp): also a 32/24-bit colour texture read back while drawing into
++								// a 32/24-bit Z buffer used as colour (the "awkward" feedback some passes make).
++								const bool z_as_color = (format.color_psm == PSMZ32 || format.color_psm == PSMZ24) &&
++								                        format.depth_psm == UINT32_MAX &&
++								                        (feedback.feedback_psm == PSMCT32 || feedback.feedback_psm == PSMCT24);
++								if (!z_as_color &&
++								    swizzle_compat_key(feedback.feedback_psm) != swizzle_compat_key(format.color_psm))
+ 									continue;
+ 							}
+ 							else if (feedback.feedback_psm != 0 || feedback.feedback_cpsm != 0)
+@@ -566,8 +607,9 @@ void GSRenderer::kick_compilation_tasks()
  							cmd->set_specialization_constant(6, feedback.feedback_psm);
  							cmd->set_specialization_constant(7, feedback.feedback_cpsm);
  
@@ -436,24 +481,83 @@ index dbe032d..5856295 100644
  							cmd->set_specialization_constant(5, active_flags);
  							cmd->extract_pipeline_state(deferred);
  							tasks.push_back(deferred);
-@@ -583,7 +607,7 @@ void GSRenderer::kick_compilation_tasks()
+@@ -583,7 +625,13 @@ void GSRenderer::kick_compilation_tasks()
  							if (rates.sample_x == 0 && rates.sample_y == 0 && can_potentially_super_sample())
  							{
  								cmd->set_specialization_constant(
 -									5, flags | VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT);
 +									5, flags | aniso_flags | VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT);
++								cmd->extract_pipeline_state(deferred);
++								tasks.push_back(deferred);
++								// LOCAL PATCH (ps2recomp): native-rate draws sampling an up-scaled (array) texture.
++								cmd->set_specialization_constant(
++									5, flags | aniso_flags | VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT |
++									   VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT);
  								cmd->extract_pipeline_state(deferred);
  								tasks.push_back(deferred);
  							}
-@@ -844,6 +868,7 @@ bool GSRenderer::init(Vulkan::Device *device_, const GSOptions &options)
+@@ -599,6 +647,9 @@ void GSRenderer::kick_compilation_tasks()
+ 
+ 		device->submit_discard(cmd);
+ 	}
++	// LOCAL PATCH (ps2recomp): the ubershader tasks so far; the small groups below (VRAM copy, upload, binning, a few
++	// dozen) are moved in front of them, every draw needs those.
++	const size_t ubershader_end = tasks.size();
+ 
+ 	{
+ 		Vulkan::DeferredPipelineCompile deferred = {};
+@@ -724,16 +775,21 @@ void GSRenderer::kick_compilation_tasks()
+ 		device->submit_discard(cmd);
+ 	}
+ 
+-	size_t num_tasks = tasks.size();
+-	size_t target_threads = (std::thread::hardware_concurrency() + 1) / 2;
+-	size_t tasks_per_thread = num_tasks / target_threads;
++	// LOCAL PATCH (ps2recomp): the other sampling rates last, and the tasks dealt out in turn (task i to thread
++	// i % threads) so every thread works on the needed variants first. Upstream gave each thread one contiguous slice,
++	// so the variants needed first sat in two or three threads' slices and took ~2 minutes (the game reached a field
++	// in one, compiling the missing ones on the draw: 80-350 ms hitches). The old slicing also dropped the remainder.
++	std::rotate(tasks.begin(), tasks.begin() + ptrdiff_t(ubershader_end), tasks.end());
++	tasks.insert(tasks.end(), later.begin(), later.end());
++	later.clear();
++	size_t target_threads = std::max<size_t>(1, (std::thread::hardware_concurrency() + 1) / 2);
+ 
+ 	for (size_t thread_index = 0; thread_index < target_threads; thread_index++)
+ 	{
+-		std::vector<Vulkan::DeferredPipelineCompile> deferred(
+-			tasks.data() + thread_index * tasks_per_thread,
+-			tasks.data() + std::min<size_t>((thread_index + 1) * tasks_per_thread, tasks.size())
+-		);
++		std::vector<Vulkan::DeferredPipelineCompile> deferred;
++		deferred.reserve(tasks.size() / target_threads + 1);
++		for (size_t i = thread_index; i < tasks.size(); i += target_threads)
++			deferred.push_back(tasks[i]);
+ 
+ 		auto async_task = std::async(std::launch::async, [this, moved_tasks = std::move(deferred)]()
+ 		{
+@@ -844,6 +900,21 @@ bool GSRenderer::init(Vulkan::Device *device_, const GSOptions &options)
  	descriptor_timeline = device->request_semaphore(VK_SEMAPHORE_TYPE_TIMELINE);
  	init_luts();
  
 +	set_anisotropic(options.anisotropic, false); // LOCAL PATCH (ps2recomp): before the variants are precompiled
++	// LOCAL PATCH (ps2recomp): the rate draws use besides the native one (same table as the sampling_rates below).
++	if (options.dynamic_super_sampling)
++		precompile_rate_x = precompile_rate_y = ~0u;
++	else
++	{
++		switch (options.super_sampling)
++		{
++		case SuperSampling::X2: precompile_rate_x = 0; precompile_rate_y = 1; break;
++		case SuperSampling::X4: precompile_rate_x = 1; precompile_rate_y = 1; break;
++		case SuperSampling::X8: precompile_rate_x = 1; precompile_rate_y = 2; break;
++		case SuperSampling::X16: precompile_rate_x = 2; precompile_rate_y = 2; break;
++		default: precompile_rate_x = 0; precompile_rate_y = 0; break;
++		}
++	}
  	kick_compilation_tasks();
  
  	// Reserve 1/3 of our budget to slab-allocate image handles.
-@@ -1307,6 +1332,11 @@ void GSRenderer::recycle_image_handle(Vulkan::ImageHandle image)
+@@ -1307,6 +1378,11 @@ void GSRenderer::recycle_image_handle(Vulkan::ImageHandle image)
  {
  	// Have to defer this until render pass is flushed, since an invalidate doesn't mean the texture is
  	// immune from reuse.
@@ -465,7 +569,7 @@ index dbe032d..5856295 100644
  	if (Util::is_pow2(image->get_width()) && Util::is_pow2(image->get_height()) &&
  	    image->get_width() <= 1024 && image->get_height() <= 1024)
  	{
-@@ -1353,7 +1383,192 @@ Vulkan::ImageHandle GSRenderer::copy_cached_texture(const Vulkan::Image &img, co
+@@ -1353,7 +1429,192 @@ Vulkan::ImageHandle GSRenderer::copy_cached_texture(const Vulkan::Image &img, co
  	return copy_img;
  }
  
@@ -659,7 +763,7 @@ index dbe032d..5856295 100644
  {
  	if (!device)
  		return {};
-@@ -1423,7 +1638,214 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
+@@ -1423,7 +1684,214 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
  	barrier.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
  
  	post_image_barriers.push_back(barrier);
@@ -875,7 +979,7 @@ index dbe032d..5856295 100644
  
  	if (enable_timestamps)
  	{
-@@ -1431,7 +1853,7 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
+@@ -1431,7 +1899,7 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
  		device->register_time_interval("CPU", std::move(start_ts), std::move(end_ts), "create-cached-texture");
  	}
  
@@ -884,7 +988,7 @@ index dbe032d..5856295 100644
  }
  
  void GSRenderer::allocate_upload_indirection(TextureAnalysis &analysis, TextureUpload &upload)
-@@ -2647,6 +3069,7 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
+@@ -2647,6 +3115,7 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
  	if (bound_texture_has_array)
  		variant_flags |= VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT;
  
@@ -892,7 +996,7 @@ index dbe032d..5856295 100644
  	cmd.set_specialization_constant(5, variant_flags);
  
  	assert(inst.sampling_rate_x_log2 <= 2);
-@@ -3914,6 +4337,74 @@ void GSRenderer::flush_cache_upload()
+@@ -3914,6 +4383,74 @@ void GSRenderer::flush_cache_upload()
  	for (auto &upload : texture_uploads)
  		upload_texture(upload);
  
@@ -968,7 +1072,7 @@ index dbe032d..5856295 100644
  	{
  		end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 diff --git a/gs/gs_renderer.hpp b/gs/gs_renderer.hpp
-index d9acc50..7f291d4 100644
+index d9acc50..77011da 100644
 --- a/gs/gs_renderer.hpp
 +++ b/gs/gs_renderer.hpp
 @@ -5,6 +5,7 @@
@@ -1025,12 +1129,15 @@ index d9acc50..7f291d4 100644
  		Scratch scratch;
  		struct
  		{
-@@ -531,6 +548,23 @@ private:
+@@ -531,6 +548,26 @@ private:
  	FlushStats stats = {}, total_stats = {};
  	void check_flush_stats();
  	bool enable_timestamps = false;
 +	uint32_t texture_upscale = 1;
 +	uint32_t aniso_flags = 0; // VARIANT_FLAG_ANISO_OFFSET bits
++	// LOCAL PATCH (ps2recomp): the sampling rate the options ask for (log2 x, y; ~0u when dynamic): its shader variants
++	// are precompiled first, together with the native rate.
++	uint32_t precompile_rate_x = ~0u, precompile_rate_y = ~0u;
 +	Vulkan::Program *texture_upscale_program = nullptr;
 +	// LOCAL PATCH (ps2recomp): HD replacement images, made once per (key, rect) and kept: building them again on every
 +	// texture cache miss (crop + staging buffer + new image, up to 8 MiB) stalled the game for 300+ ms in Mac Anu.

@@ -54,11 +54,21 @@ namespace ps2x::hud
             bool hud = true;
         };
 
+        // A SCISSOR_1/2 write inside the packet (A+D): where its 64-bit value sits.
+        struct ScissorWrite
+        {
+            uint32_t offset;
+            uint64_t value;
+            uint32_t fbp;
+            uint32_t width;
+        };
+
         struct Walker
         {
             GsState state;
             std::vector<Vertex> &vertices;
             std::vector<Run> &runs;
+            std::vector<ScissorWrite> &scissors;
             bool open = false;
 
             void closeRun() { open = false; }
@@ -120,6 +130,10 @@ namespace ps2x::hud
                 case 0x0D:   // XYZ3
                     lastY = static_cast<uint16_t>(value >> 16);
                     vertex(offset, static_cast<uint16_t>(value), static_cast<uint32_t>(value >> 32));
+                    break;
+                case 0x40:   // SCISSOR_1
+                case 0x41:   // SCISSOR_2
+                    scissors.push_back({offset, value, state.fbp[address - 0x40u], state.width[address - 0x40u]});
                     break;
                 case 0x18:   // XYOFFSET_1
                 case 0x19:   // XYOFFSET_2
@@ -358,11 +372,13 @@ namespace ps2x::hud
             return;
         thread_local std::vector<Vertex> vertices;
         thread_local std::vector<Run> runs;
+        thread_local std::vector<ScissorWrite> scissors;
         vertices.clear();
         runs.clear();
+        scissors.clear();
         const Rule saved = g_rule; // the walker reads g_rule (minZ, texture base) while it classifies
         g_rule = g_maskRule;
-        Walker walker{state, vertices, runs};
+        Walker walker{state, vertices, runs, scissors};
         walker.walk(data, sizeBytes);
         g_rule = saved;
         std::lock_guard<std::mutex> lock(g_maskMutex);
@@ -552,9 +568,11 @@ namespace ps2x::hud
             return data;
         thread_local std::vector<Vertex> vertices;
         thread_local std::vector<Run> runs;
+        thread_local std::vector<ScissorWrite> scissors;
         vertices.clear();
         runs.clear();
-        Walker walker{state, vertices, runs};
+        scissors.clear();
+        Walker walker{state, vertices, runs, scissors};
         walker.walk(data, sizeBytes);
         // Runs that span the whole frame (a fade, a band behind the text) keep covering it.
         const auto fullWidth = [](const Run &run)
@@ -569,7 +587,7 @@ namespace ps2x::hud
 
         for (const auto &window : s_trace)
         {
-            if (state.tick < window.first || state.tick >= window.second || runs.empty())
+            if (state.tick < window.first || state.tick >= window.second || (runs.empty() && scissors.empty()))
                 continue;
             std::fprintf(stderr, "[hud] t=%llu path=%u size=%u runs=%zu:", static_cast<unsigned long long>(state.tick),
                          static_cast<uint32_t>(path), sizeBytes, runs.size());
@@ -577,6 +595,9 @@ namespace ps2x::hud
                 std::fprintf(stderr, " %c%u[%.0f..%.0f y%.0f..%.0f f%u t%d w%u p%u z%x..%x]", run.hud ? 'H' : '-', run.count, run.x0 / 16.0f,
                              run.x1 / 16.0f, run.y0 / 16.0f, run.y1 / 16.0f, run.fbp, run.tme ? static_cast<int>(run.tbp) : -1, run.width,
                              static_cast<unsigned>(run.prim), run.z0, run.z1);
+            for (const ScissorWrite &sc : scissors)
+                std::fprintf(stderr, " S[%u..%u y%u..%u f%u]", unsigned(sc.value & 0x7FFu), unsigned((sc.value >> 16) & 0x7FFu),
+                             unsigned((sc.value >> 32) & 0x7FFu), unsigned((sc.value >> 48) & 0x7FFu), sc.fbp);
             std::fprintf(stderr, "\n");
         }
         if (!layoutPath)
@@ -646,6 +667,36 @@ namespace ps2x::hud
                 const float mapped = std::round(mapX(x, w, anchor) * 16.0f) + static_cast<float>(v.ofx);
                 const uint16_t nx = static_cast<uint16_t>(std::clamp(mapped, 0.0f, 65535.0f));
                 std::memcpy(scratch.data() + v.offset, &nx, 2);
+            }
+        }
+        // A clipping rectangle (SCISSOR) over the scene follows the HUD it clips. The field minimap sets one to its window
+        // and then draws map tiles wider than it: with the tiles and the "Default Map" label moved but the rectangle left
+        // at its 4:3 place, the label was cut on one side and the tiles spilled past the frame on the other.
+        if (!screen2d)
+        {
+            for (const ScissorWrite &sc : scissors)
+            {
+                const uint32_t x0 = static_cast<uint32_t>(sc.value & 0x7FFu);
+                const uint32_t x1 = static_cast<uint32_t>((sc.value >> 16) & 0x7FFu);
+                const uint32_t y0 = static_cast<uint32_t>((sc.value >> 32) & 0x7FFu);
+                // Only a window inside the picture: a rectangle from a corner or an edge is a screen effect's work area
+                // (a reduced copy of the frame drawn in its top-left corner), which must stay where the effect reads it.
+                if (sc.width == 0u || x1 < x0 || x0 <= 4u || y0 <= 4u || x1 + 5u >= sc.width ||
+                    !sceneRecent(sc.fbp, state.tick))
+                    continue;
+                if (!copied)
+                {
+                    scratch.assign(data, data + sizeBytes);
+                    copied = true;
+                }
+                const float w = static_cast<float>(sc.width);
+                const float centre = 0.5f * static_cast<float>(x0 + x1 + 1u);
+                const Anchor anchor = centreAll ? Anchor::Centre : centre < g_rule.edgeSplit * w ? Anchor::Left : Anchor::Right;
+                const auto map = [&](float x) { return static_cast<uint64_t>(std::clamp(std::lround(mapX(x, w, anchor)), 0L, 2047L)); };
+                const uint64_t nx0 = map(static_cast<float>(x0));
+                const uint64_t nx1 = std::max<uint64_t>(nx0, map(static_cast<float>(x1 + 1u)) - 1u); // x1 is inclusive
+                const uint64_t value = (sc.value & ~0x07FF07FFull) | nx0 | (nx1 << 16);
+                std::memcpy(scratch.data() + sc.offset, &value, 8);
             }
         }
         return copied ? scratch.data() : data;
