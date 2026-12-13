@@ -1756,7 +1756,8 @@ namespace
             // Default: every skipped frame repeats the last picture. Camera and objects only move on logic frames, so redrawing
             // gained nothing visible and every effect the replay missed (event fades, menus) flickered at 30 Hz.
             // PS2X_DOTHACK_LOGIC30_REPLAY=1 keeps the redraw + replay path (for later, with interpolated motion).
-            static const bool s_interp = std::getenv("PS2X_DOTHACK_LOGIC30_INTERP") != nullptr;
+            // Interpolated in-between frames are the 60 fps mode's default (PS2X_DOTHACK_LOGIC30_INTERP=0 repeats frames).
+            static const bool s_interp = []() { const char *v = std::getenv("PS2X_DOTHACK_LOGIC30_INTERP"); return !v || v[0] != '0'; }();
             static const bool s_replayMode = s_interp || std::getenv("PS2X_DOTHACK_LOGIC30_REPLAY") != nullptr;
             g_interpMode = s_interp;
             ++g_roundCounter;

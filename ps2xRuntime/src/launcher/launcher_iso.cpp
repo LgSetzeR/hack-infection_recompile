@@ -44,7 +44,7 @@ namespace launcher::iso
             image.file.open(path, std::ios::binary);
             if (!image.file)
             {
-                error = "The file could not be opened.";
+                error = "Não foi possível abrir o arquivo.";
                 return false;
             }
             image.file.seekg(0, std::ios::end);
@@ -63,7 +63,7 @@ namespace launcher::iso
                     return true;
                 }
             }
-            error = "This is not a disc image (no ISO 9660 volume found).";
+            error = "Este arquivo não é uma imagem de disco (sem volume ISO 9660).";
             return false;
         }
 
@@ -116,13 +116,13 @@ namespace launcher::iso
             uint8_t pvd[2048];
             if (!image.readSector(16, pvd))
             {
-                error = "The disc image is cut short.";
+                error = "A imagem do disco está incompleta.";
                 return false;
             }
             const uint8_t *root = pvd + 156;
             if (!listDirectory(image, le32(root + 2), le32(root + 10), "", out, 0))
             {
-                error = "The disc image's file table could not be read.";
+                error = "Não foi possível ler a tabela de arquivos da imagem.";
                 return false;
             }
             return true;
@@ -182,16 +182,16 @@ namespace launcher::iso
             }
         if (result.bootFile.empty())
         {
-            result.message = "This disc image has no PlayStation 2 boot file (SYSTEM.CNF).";
+            result.message = "Esta imagem não tem o arquivo de boot do PlayStation 2 (SYSTEM.CNF).";
             return result;
         }
         if (upper(result.bootFile) != upper(expectedBootFile))
         {
-            result.message = "This is a different game (" + result.bootFile + "). This launcher needs Shinobi (USA), " + expectedBootFile + ".";
+            result.message = "Este é outro jogo (" + result.bootFile + "). O launcher precisa de .hack//INFECTION (USA), " + expectedBootFile + ".";
             return result;
         }
         result.ok = true;
-        result.message = "Shinobi (USA), " + result.bootFile + ". Ready to set up.";
+        result.message = ".hack//INFECTION (USA), " + result.bootFile + ". Pronto para instalar.";
         return result;
     }
 
@@ -224,12 +224,12 @@ namespace launcher::iso
             {
                 done += entry.size; // already there
                 if (progress && !progress(static_cast<int>(done * 100 / total), entry.path))
-                    return "Cancelled.";
+                    return "Cancelado.";
                 continue;
             }
             std::ofstream out(target, std::ios::binary | std::ios::trunc);
             if (!out)
-                return "Could not write " + target.string() + " (is there room on the drive?).";
+                return "Não foi possível gravar " + target.string() + " (há espaço no disco?).";
             uint32_t remaining = entry.size;
             uint32_t lba = entry.lba;
             std::vector<uint8_t> sector(2048);
@@ -238,16 +238,16 @@ namespace launcher::iso
                 const uint32_t sectorsNow = std::min<uint32_t>(512u, (remaining + 2047u) / 2048u);
                 for (uint32_t s = 0; s < sectorsNow; ++s)
                     if (!image.readSector(lba + s, buffer.data() + static_cast<size_t>(s) * 2048u))
-                        return "The disc image is damaged near " + entry.path + ".";
+                        return "A imagem do disco está danificada perto de " + entry.path + ".";
                 const uint32_t bytes = std::min<uint32_t>(remaining, sectorsNow * 2048u);
                 out.write(reinterpret_cast<const char *>(buffer.data()), bytes);
                 if (!out)
-                    return "Could not write " + target.string() + " (is there room on the drive?).";
+                    return "Não foi possível gravar " + target.string() + " (há espaço no disco?).";
                 remaining -= bytes;
                 lba += sectorsNow;
                 done += bytes;
                 if (progress && !progress(static_cast<int>(std::min<uint64_t>(done * 100 / total, 100)), entry.path))
-                    return "Cancelled.";
+                    return "Cancelado.";
             }
         }
         if (progress)

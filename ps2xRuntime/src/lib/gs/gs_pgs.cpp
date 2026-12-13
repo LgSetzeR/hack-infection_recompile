@@ -16,6 +16,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <condition_variable>
+#include <filesystem>
+#include <iterator>
+#include <fstream>
 #include <mutex>
 #include <thread>
 #include <string>
@@ -104,6 +107,12 @@ namespace ps2x::pgs
         {
             std::mutex mutex;
             bool started = false;
+            // LOCAL PATCH: the Vulkan pipeline cache on disk (pipelineCachePath). Granite turns the driver's own cache off
+            // when the driver supports pipeline binaries, so without this every run compiled the same ~30 shader variants
+            // again, each a 0.15-0.6 s stall of the game.
+            std::filesystem::path pipelineCacheFile;
+            size_t pipelineCacheSaved = 0;
+            uint32_t pipelineCacheVsyncs = 0;
             bool failed = false;
             Context context;
             Device device;
@@ -221,6 +230,61 @@ namespace ps2x::pgs
             options.super_sampling = quality.samples;
             options.super_sampled_textures = true;
             s.scanoutShift = quality.scanoutShift;
+            // LOCAL PATCH: settings game.hd_textures: the remastered textures from texturas_hd (next to the game folder, or
+            // inside it) unless PS2X_HD_TEXTURES already names a folder (the renderer reads it when textures come in).
+            if (!std::getenv("PS2X_HD_TEXTURES") && ps2x::settings::getBool("game", "hd_textures"))
+            {
+                std::error_code ec;
+                const std::filesystem::path elfDir = ps2x::settings::filePath().parent_path();
+                for (const std::filesystem::path &folder : {elfDir / ".." / "texturas_hd", elfDir / "texturas_hd"})
+                {
+                    if (!std::filesystem::is_directory(folder, ec))
+                        continue;
+                    const std::string path = std::filesystem::weakly_canonical(folder, ec).string();
+#if defined(_WIN32)
+                    _putenv_s("PS2X_HD_TEXTURES", path.c_str());
+#else
+                    setenv("PS2X_HD_TEXTURES", path.c_str(), 1);
+#endif
+                    std::fprintf(stderr, "[pgs] HD textures from %s\n", path.c_str());
+                    break;
+                }
+            }
+            {
+                // Only on request (PS2X_PGS_PIPELINE_CACHE=<file>): measured on an RTX 3060 Ti, a cache loaded from disk
+                // (~190 MB with every precompiled variant) made the draws' own compiles far slower (6 ms -> 250-390 ms,
+                // 3 -> 20 stalls per session), while an empty cache plus the start-up precompile leaves only a few
+                // ~6 ms ones. The variants the game uses are precompiled at start (with the anisotropic taps).
+                const char *custom = std::getenv("PS2X_PGS_PIPELINE_CACHE");
+                if (custom && *custom && std::strcmp(custom, "off") != 0)
+                    s.pipelineCacheFile = custom;
+                else
+                {
+                    std::error_code ec; // an old file from the builds that wrote one by default
+                    std::filesystem::remove(ps2x::settings::filePath().parent_path() / "vulkan_cache.bin", ec);
+                }
+                std::vector<uint8_t> blob;
+                if (!s.pipelineCacheFile.empty())
+                {
+                    std::ifstream in(s.pipelineCacheFile, std::ios::binary);
+                    if (in)
+                        blob.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+                }
+                const bool ok = s.device.init_pipeline_cache(blob.empty() ? nullptr : blob.data(), blob.size());
+                s.pipelineCacheSaved = ok ? blob.size() : 0;
+                if (!s.pipelineCacheFile.empty())
+                    std::fprintf(stderr, "[pgs] shader cache %s: %zu KiB%s\n", s.pipelineCacheFile.string().c_str(),
+                                 blob.size() / 1024, ok ? "" : " (not usable, starting a new one)");
+            }
+#ifdef PS2X_PGS_TEXTURE_UPSCALE_PATCH
+            {
+                // The anisotropic taps before init: the shader variants precompiled at start carry them (the set below
+                // through the hacks only repeats it). Without this every variant was compiled on its first draw.
+                const char *env = std::getenv("PS2X_PGS_ANISO");
+                const int taps = std::atoi((env ? std::string(env) : ps2x::settings::get("video", "anisotropic")).c_str());
+                options.anisotropic = taps >= 2 ? static_cast<uint32_t>(taps) : 1u;
+            }
+#endif
             if (!s.gs.init(&s.device, options))
                 return fail("GSInterface init failed");
             // LOCAL PATCH: settings video.sharp_textures (PS2X_PGS_SHARP_TEXTURES=1): always the finest texture level;
@@ -493,6 +557,54 @@ namespace ps2x::pgs
         decoder->cv.notify_one();
     }
 
+    // Writes the pipeline cache when shaders were compiled since the last write (checked every 300 VSyncs, and at
+    // shutdown). Written to a temporary file first, so a crash never leaves a broken cache.
+    void savePipelineCacheLocked(State &s, bool now)
+    {
+        if (s.pipelineCacheFile.empty() || (!now && ++s.pipelineCacheVsyncs % 300u != 0u))
+            return;
+        size_t size = s.device.get_pipeline_cache_size();
+        if (size == 0 || size == s.pipelineCacheSaved)
+            return;
+        // The precompile threads keep adding pipelines: when the cache grew between the size and the copy, the copy fails
+        // as incomplete; asked again (the file must be exactly the copy, it carries a hash of it).
+        std::vector<uint8_t> blob;
+        bool copied = false;
+        for (int attempt = 0; attempt < 4 && !copied; ++attempt)
+        {
+            if (attempt)
+                size = s.device.get_pipeline_cache_size();
+            blob.resize(size);
+            copied = size != 0 && s.device.get_pipeline_cache_data(blob.data(), blob.size());
+        }
+        if (!copied)
+            return;
+        // The file is large (100-200 MB with every variant): written on a helper thread, never two at once. At shutdown
+        // the write is waited for.
+        static std::atomic<bool> s_writing{false};
+        if (s_writing.exchange(true))
+            return; // the next check writes it
+        s.pipelineCacheSaved = size;
+        std::thread writer([blob = std::move(blob), file = s.pipelineCacheFile]()
+        {
+            std::filesystem::path temporary = file;
+            temporary += ".tmp";
+            bool ok = false;
+            {
+                std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+                ok = out && out.write(reinterpret_cast<const char *>(blob.data()), std::streamsize(blob.size()));
+            }
+            std::error_code ec;
+            if (ok)
+                std::filesystem::rename(temporary, file, ec);
+            s_writing.store(false);
+        });
+        if (now)
+            writer.join();
+        else
+            writer.detach();
+    }
+
     void readDepthLocked(State &s, const Priv &priv)
     {
         const auto &regs = s.gs.get_register_state();
@@ -721,6 +833,7 @@ namespace ps2x::pgs
             readbackLocked(s, result, field);
         if (g_ps2PostfxDepthWanted.load(std::memory_order_relaxed))
             readDepthLocked(s, priv);
+        savePipelineCacheLocked(s, false);
         // LOCAL DEBUG: PS2X_PGS_SYNC=1 waits for the GPU every frame (a software Vulkan driver falls behind and queues
         // work without bound otherwise).
         static const bool s_sync = std::getenv("PS2X_PGS_SYNC") != nullptr;
@@ -1018,6 +1131,9 @@ namespace ps2x::pgs
         State &s = state();
         std::lock_guard<std::mutex> lock(s.mutex);
         if (s.started)
+        {
             s.device.wait_idle();
+            savePipelineCacheLocked(s, true);
+        }
     }
 }

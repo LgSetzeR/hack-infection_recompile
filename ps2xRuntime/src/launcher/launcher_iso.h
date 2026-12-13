@@ -14,10 +14,10 @@ namespace launcher::iso
     {
         bool ok = false;
         std::string message;  // what to show the user
-        std::string bootFile; // e.g. SLUS_204.59
+        std::string bootFile; // e.g. SLUS_202.67
     };
 
-    // Opens the image and reads SYSTEM.CNF. ok only when it boots the expected file (SLUS_204.59, Shinobi, USA).
+    // Opens the image and reads SYSTEM.CNF. ok only when it boots the expected file (SLUS_202.67, .hack//INFECTION, USA).
     Check check(const std::filesystem::path &image, const std::string &expectedBootFile);
 
     // Copies every file of the image into destination (same folders and names; ";1" version suffixes dropped). Files already

@@ -1428,6 +1428,44 @@ static uint32_t FpsTargetSetting()
     return s_target;
 }
 
+// LOCAL PATCH: the light source for the sun rays (settings video.postfx_sunrays), found once per picture here instead of
+// by every pixel of the window shader (that was 48 texture reads per pixel, a large part of the effects' cost at 1080p and
+// above): the centroid of the very bright parts of an 8 x 6 grid of 4 x 4-pixel averages. x, y in picture coordinates
+// (0..1), z = strength (0: no light, no rays).
+static float g_postfxLight[3] = {0.0f, 0.0f, 0.0f};
+static void FindPostfxLight(const uint8_t *pixels, uint32_t width, uint32_t height, size_t rowBytes)
+{
+    if (!pixels || width < 16u || height < 16u)
+        return;
+    float ax = 0.0f, ay = 0.0f, total = 0.0f;
+    for (uint32_t gy = 0; gy < 6u; ++gy)
+        for (uint32_t gx = 0; gx < 8u; ++gx)
+        {
+            const float fx = (gx + 0.5f) / 8.0f, fy = (gy + 0.5f) / 6.0f;
+            const uint32_t cx = std::min<uint32_t>(static_cast<uint32_t>(fx * width), width - 3u);
+            const uint32_t cy = std::min<uint32_t>(static_cast<uint32_t>(fy * height), height - 3u);
+            float l = 0.0f;
+            for (uint32_t y = cy - 1u; y < cy + 3u; ++y)
+            {
+                const uint8_t *row = pixels + y * rowBytes + (cx - 1u) * 4u;
+                for (uint32_t x = 0; x < 4u; ++x)
+                    l += 0.299f * row[x * 4u] + 0.587f * row[x * 4u + 1u] + 0.114f * row[x * 4u + 2u];
+            }
+            const float w = std::max(l / (16.0f * 255.0f) - 0.82f, 0.0f);
+            ax += fx * w;
+            ay += fy * w;
+            total += w;
+        }
+    // Eased a little from picture to picture, so the rays do not jump when a bright spot appears or goes.
+    const float x = total > 0.02f ? ax / total : g_postfxLight[0];
+    const float y = total > 0.02f ? ay / total : g_postfxLight[1];
+    const float z = total > 0.02f ? std::min(total * 2.0f, 1.0f) : 0.0f;
+    const float k = g_postfxLight[2] > 0.0f ? 0.35f : 1.0f;
+    g_postfxLight[0] += (x - g_postfxLight[0]) * k;
+    g_postfxLight[1] += (y - g_postfxLight[1]) * k;
+    g_postfxLight[2] += (z - g_postfxLight[2]) * 0.35f;
+}
+
 static void UploadVulkanFrame(Texture2D &tex, uint64_t currentTick, uint32_t &outWidth, uint32_t &outHeight)
 {
     static std::vector<uint8_t> s_frame;
@@ -1477,6 +1515,7 @@ static void UploadVulkanFrame(Texture2D &tex, uint64_t currentTick, uint32_t &ou
             UnloadImage(blank);
         }
         UpdateTexture(tex, pixels);
+        FindPostfxLight(pixels, width, height, size_t(width) * 4u);
         s_width = width;
         s_height = height;
         DumpPresentedFrame(currentTick, pixels, width, height, width * 4u, 0u);
@@ -1640,6 +1679,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     }
 
     UpdateTexture(tex, s_uploadBuffer.data());
+    FindPostfxLight(s_uploadBuffer.data(), std::min<uint32_t>(width, FB_WIDTH), std::min<uint32_t>(presentedHeight, FB_HEIGHT),
+                    size_t(FB_WIDTH) * 4u);
     outWidth = width;
     outHeight = presentedHeight;
     s_lastHeight = presentedHeight;
@@ -4064,27 +4105,15 @@ vec3 bloomAt(vec2 uv)
     {
         float a = float(i) * 0.785398 + 0.39;
         vec2 d = vec2(cos(a), sin(a));
-        sum += brightPass(texture(texture0, uv + d * r1).rgb, 0.62);
-        sum += 0.6 * brightPass(texture(texture0, uv + d * r2).rgb, 0.62);
+        // (the HUD gives no glow: the minimap and portraits are bright and burned white)
+        sum += brightPass(texture(texture0, uv + d * r1).rgb, 0.62) * (1.0 - hudAt(uv + d * r1));
+        sum += 0.6 * brightPass(texture(texture0, uv + d * r2).rgb, 0.62) * (1.0 - hudAt(uv + d * r2));
     }
     return sum / 12.8;
 }
 
-// The light source: the centroid of the very bright parts of a coarse grid over the picture (none: w = 0).
-vec3 lightSource()
-{
-    vec2 acc = vec2(0.0);
-    float total = 0.0;
-    for (int y = 0; y < 6; ++y)
-        for (int x = 0; x < 8; ++x)
-        {
-            vec2 p = (vec2(float(x), float(y)) + 0.5) / vec2(8.0, 6.0) * pictureUv;
-            float w = max(luma(texture(texture0, p).rgb) - 0.82, 0.0);
-            acc += p * w;
-            total += w;
-        }
-    return total > 0.02 ? vec3(acc / total, min(total * 2.0, 1.0)) : vec3(0.0);
-}
+// The light source (found on the CPU once per picture, FindPostfxLight): xy in texture coordinates, z strength (0: none).
+uniform vec3 lightInfo;
 
 vec3 raysAt(vec2 uv, vec3 light)
 {
@@ -4095,7 +4124,7 @@ vec3 raysAt(vec2 uv, vec3 light)
     for (int i = 0; i < 24; ++i)
     {
         p += delta;
-        sum += brightPass(texture(texture0, p).rgb, 0.7) * decay;
+        sum += brightPass(texture(texture0, p).rgb, 0.7) * decay * (1.0 - hudAt(p));
         decay *= 0.93;
     }
     return sum / 24.0 * light.z * vec3(1.0, 0.92, 0.78);
@@ -4161,7 +4190,10 @@ float horizonOcclusion(vec2 uv)
         }
         occ += max(h1 + h2 - 0.1, 0.0) * 0.5; // a small bias: rounding in the depth does not darken flat ground
     }
-    return clamp(1.0 - occ / 4.0 * 1.5, 0.0, 1.0);
+    // Far away (less than a fifth of the focus depth, i.e. 5x farther than what the camera looks at) the half-resolution
+    // depth is too coarse: occlusion there only made black speckles on silhouettes, so it fades out.
+    float near = focusZ > 0.0 ? smoothstep(focusZ * 0.12, focusZ * 0.3, d) : 1.0;
+    return clamp(1.0 - occ / 4.0 * 1.5 * near, 0.0, 1.0);
 }
 
 // How blurred a pixel at depth z is, 0 .. 1: only what lies well behind the focus (from 1.7x its distance, fully at
@@ -4267,13 +4299,14 @@ void main()
         color = depthOfField(uv, color);
     if (aoStrength > 0.0 && aoValid == 1)
         color *= mix(1.0, aoMode == 1 ? horizonOcclusion(uv) : occlusion(uv), aoStrength);
+    float scene = 1.0 - hudAt(uv); // the HUD itself is not brightened either
     if (bloom > 0.0)
-        color += bloomAt(uv) * bloom * 1.6;
+        color += bloomAt(uv) * bloom * 1.6 * scene;
     if (rays > 0.0)
     {
-        vec3 light = lightSource();
+        vec3 light = lightInfo;
         if (light.z > 0.0)
-            color += raysAt(uv, light) * rays * 2.2;
+            color += raysAt(uv, light) * rays * 2.2 * scene;
     }
     if (vibrance > 0.0)
     {
@@ -4317,6 +4350,7 @@ void main()
         int uniformScreenStep = -1;
         float sharpen = 0.0f; // settings video.sharpening (0..100) / 100
         float bloom = 0.0f, rays = 0.0f, vibrance = 0.0f, ao = 0.0f; // settings video.postfx_* / 100
+        int uniformLight = -1;
         int uniformBloom = -1, uniformRays = -1, uniformVibrance = -1, uniformAo = -1, uniformAoValid = -1, uniformDepth = -1;
         int uniformAoMode = -1, uniformDof = -1, uniformFocus = -1, uniformLutMode = -1, uniformLutStrength = -1,
             uniformLut = -1, uniformLutSize = -1;
@@ -4325,6 +4359,8 @@ void main()
         uint32_t maskSerial = 0;
         uint32_t maskFrameW = 512, maskFrameH = 448; // frame pixels the picture shows (for the mask's scale)
         float dof = 0.0f, lutStrength = 0.0f, focusZ = 0.0f;
+        static constexpr float kMaxSharpen = 0.8f, kMaxBloom = 0.45f, kMaxRays = 0.7f, kMaxVibrance = 0.55f, kMaxAo = 0.55f,
+                               kMaxDof = 0.6f;
         Texture2D lutTex{};
         bool lutTried = false;
         Texture2D depthTex{};
@@ -4461,20 +4497,26 @@ void main()
             }
             showFps = settings::getBool("performance", "show_fps");
             antialias = settings::getBool("video", "antialias");
-            sharpen = static_cast<float>(std::clamp(settings::getNumber("video", "sharpening"), 0, 100)) / 100.0f;
-            bloom = static_cast<float>(std::clamp(settings::getNumber("video", "postfx_bloom"), 0, 100)) / 100.0f;
-            rays = static_cast<float>(std::clamp(settings::getNumber("video", "postfx_sunrays"), 0, 100)) / 100.0f;
-            vibrance = static_cast<float>(std::clamp(settings::getNumber("video", "postfx_vibrance"), 0, 100)) / 100.0f;
-            ao = static_cast<float>(std::clamp(settings::getNumber("video", "postfx_ssao"), 0, 100)) / 100.0f;
-            aoMode = settings::get("video", "postfx_ao_mode") == "gtao" ? 1 : 0;
-            dof = static_cast<float>(std::clamp(settings::getNumber("video", "postfx_dof"), 0, 100)) / 100.0f;
+            // The settings are levels (launcher: 25 low, 50 medium, 75 high, 100 ultra); kMax* is the shader strength at 100,
+            // the strongest each effect was checked to still look right (above it: burned highlights, black halos, the
+            // whole scene blurred). The old neighbour-count SSAO darkened flat ground and showed the HUD as light boxes:
+            // the horizon AO (GTAO) is always used now.
+            const auto level = [](const char *key, float max)
+            { return static_cast<float>(std::clamp(settings::getNumber("video", key), 0, 100)) / 100.0f * max; };
+            sharpen = level("sharpening", kMaxSharpen);
+            bloom = level("postfx_bloom", kMaxBloom);
+            rays = level("postfx_sunrays", kMaxRays);
+            vibrance = level("postfx_vibrance", kMaxVibrance);
+            ao = level("postfx_ssao", kMaxAo);
+            aoMode = 1;
+            dof = level("postfx_dof", kMaxDof);
             {
                 const std::string look = settings::get("video", "postfx_lut");
                 lutMode = look == "altimit" ? 1 : look == "crepusculo" ? 2 : look == "cinema" ? 3 : look == "arquivo" ? 4 : 0;
             }
             lutStrength = static_cast<float>(std::clamp(settings::getNumber("video", "postfx_lut_strength"), 0, 100)) / 100.0f;
             g_ps2PostfxDepthWanted.store(ao > 0.0f || dof > 0.0f, std::memory_order_relaxed);
-            ps2x::hud::setMaskWanted(ao > 0.0f || dof > 0.0f);
+            ps2x::hud::setMaskWanted(ao > 0.0f || dof > 0.0f || bloom > 0.0f || rays > 0.0f);
         }
 
         // Draws the frame, through the filter shader when a filter or FXAA is on.
@@ -4497,6 +4539,7 @@ void main()
                 uniformScreenStep = GetShaderLocation(shader, "screenStep");
                 uniformBloom = GetShaderLocation(shader, "bloom");
                 uniformRays = GetShaderLocation(shader, "rays");
+                uniformLight = GetShaderLocation(shader, "lightInfo");
                 uniformVibrance = GetShaderLocation(shader, "vibrance");
                 uniformAo = GetShaderLocation(shader, "aoStrength");
                 uniformAoValid = GetShaderLocation(shader, "aoValid");
@@ -4529,6 +4572,8 @@ void main()
                 SetShaderValue(shader, uniformScreenStep, step, SHADER_UNIFORM_VEC2);
                 SetShaderValue(shader, uniformBloom, &bloom, SHADER_UNIFORM_FLOAT);
                 SetShaderValue(shader, uniformRays, &rays, SHADER_UNIFORM_FLOAT);
+                const float light[3] = {g_postfxLight[0] * corner[0], g_postfxLight[1] * corner[1], g_postfxLight[2]};
+                SetShaderValue(shader, uniformLight, light, SHADER_UNIFORM_VEC3);
                 SetShaderValue(shader, uniformVibrance, &vibrance, SHADER_UNIFORM_FLOAT);
                 SetShaderValue(shader, uniformAo, &ao, SHADER_UNIFORM_FLOAT);
                 int aoValid = 0;
@@ -4983,8 +5028,8 @@ void PS2Runtime::run()
             dstHeight};
         presentation.drawFrame(frameTex, srcRect, dstRect);
         presentation.drawFps(dstRect);
-        if (ps2x::ingame::isOpen()) // the game dimmed behind the in-game menu
-            DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Fade(BLACK, 0.6f));
+        if (const float dim = ps2x::ingame::dimAmount(); dim > 0.0f) // the game dimmed behind the in-game menu
+            DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Fade(BLACK, dim));
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
@@ -5006,6 +5051,67 @@ void PS2Runtime::run()
                     const std::string file = std::string(s_shotDir) + "/win_t" + std::to_string(s_next) + ".png";
                     ExportImage(shot, file.c_str());
                     UnloadImage(shot);
+                    // PS2X_WINDOW_SHOT_EFFECTS=1: the same frame again with no effect (fx_t<vsync>_sem.png) and with one
+                    // effect at a time (fx_t<vsync>_<effect>.png), 720 pixels high whatever the window, for the launcher's
+                    // with/without pictures. Effects that need the depth picture (AO, depth of field) need one of them on
+                    // in the settings so it is made.
+                    static const bool s_effects = std::getenv("PS2X_WINDOW_SHOT_EFFECTS") != nullptr;
+                    if (s_effects)
+                    {
+                        auto &p = presentation;
+                        const auto saved = std::make_tuple(p.antialias, p.sharpen, p.bloom, p.rays, p.vibrance, p.ao, p.aoMode, p.dof,
+                                                           p.lutMode, p.lutStrength);
+                        // Each effect alone at 25 / 50 / 75 / 100 % of its setting (PS2X_WINDOW_SHOT_EFFECTS=1), plus none.
+                        struct Effect
+                        {
+                            const char *name;
+                            void (*set)(decltype(presentation) &, float);
+                        };
+                        static const Effect kEffects[] = {
+                            {"gtao", [](decltype(presentation) &q, float v) { q.ao = v * q.kMaxAo; q.aoMode = 1; }},
+                            {"bloom", [](decltype(presentation) &q, float v) { q.bloom = v * q.kMaxBloom; }},
+                            {"sunrays", [](decltype(presentation) &q, float v) { q.rays = v * q.kMaxRays; }},
+                            {"vibrance", [](decltype(presentation) &q, float v) { q.vibrance = v * q.kMaxVibrance; }},
+                            {"dof", [](decltype(presentation) &q, float v) { q.dof = v * q.kMaxDof; }},
+                            {"altimit", [](decltype(presentation) &q, float v) { q.lutMode = 1; q.lutStrength = v; }},
+                            {"crepusculo", [](decltype(presentation) &q, float v) { q.lutMode = 2; q.lutStrength = v; }},
+                            {"cinema", [](decltype(presentation) &q, float v) { q.lutMode = 3; q.lutStrength = v; }},
+                            {"sharpen", [](decltype(presentation) &q, float v) { q.sharpen = v * q.kMaxSharpen; }},
+                            {"fxaa", [](decltype(presentation) &q, float v) { q.antialias = v >= 1.0f; }},
+                        };
+                        static RenderTexture2D s_target{};
+                        const float shape = dstRect.height > 0.0f ? dstRect.width / dstRect.height : 4.0f / 3.0f; // as presented
+                        const int outW = static_cast<int>(720.0f * shape + 0.5f) & ~1;
+                        if (s_target.id == 0 || s_target.texture.width != outW)
+                        {
+                            if (s_target.id != 0)
+                                UnloadRenderTexture(s_target);
+                            s_target = LoadRenderTexture(outW, 720);
+                        }
+                        const Rectangle outRect{0.0f, 0.0f, static_cast<float>(outW), 720.0f};
+                        const auto shoot = [&](const std::string &name, const Effect *effect, float level)
+                        {
+                            p.antialias = false;
+                            p.sharpen = p.bloom = p.rays = p.vibrance = p.ao = p.dof = p.lutStrength = 0.0f;
+                            p.lutMode = 0;
+                            if (effect)
+                                effect->set(p, level);
+                            BeginTextureMode(s_target);
+                            ClearBackground(BLACK);
+                            p.drawFrame(frameTex, srcRect, outRect);
+                            EndTextureMode();
+                            Image fx = LoadImageFromTexture(s_target.texture);
+                            ImageFlipVertical(&fx);
+                            ExportImage(fx, (std::string(s_shotDir) + "/fx_t" + std::to_string(s_next) + "_" + name + ".png").c_str());
+                            UnloadImage(fx);
+                        };
+                        shoot("sem", nullptr, 0.0f);
+                        for (const Effect &effect : kEffects)
+                            for (int pct : {25, 50, 75, 100})
+                                if (std::strcmp(effect.name, "fxaa") != 0 || pct == 100)
+                                    shoot(std::string(effect.name) + "_" + std::to_string(pct), &effect, pct / 100.0f);
+                        std::tie(p.antialias, p.sharpen, p.bloom, p.rays, p.vibrance, p.ao, p.aoMode, p.dof, p.lutMode, p.lutStrength) = saved;
+                    }
                     s_next += s_step;
                     --s_left;
                 }
@@ -5052,6 +5158,11 @@ void PS2Runtime::run()
                     ps2x::ingame::open(hwnd);
             }
             else if (combo && !ps2x::ingame::isOpen())
+                ps2x::ingame::open(hwnd);
+            // Test aid: PS2X_MENU_TEST_OPEN=<n> opens the menu once, n presented frames after start.
+            static const long s_menuTestOpen = []() { const char *v = std::getenv("PS2X_MENU_TEST_OPEN"); return v ? std::atol(v) : 0L; }();
+            static long s_menuFrames = 0;
+            if (s_menuTestOpen > 0 && ++s_menuFrames == s_menuTestOpen && !ps2x::ingame::isOpen())
                 ps2x::ingame::open(hwnd);
             {
                 static bool s_vu0SelfTestDone = false;
@@ -5151,8 +5262,8 @@ void PS2Runtime::run()
                 }
             }
             ps2x::ingame::update(hwnd);
-            if (m_eeScheduler && m_eeScheduler->paused() != ps2x::ingame::isOpen())
-                m_eeScheduler->setPaused(ps2x::ingame::isOpen());
+            if (m_eeScheduler && m_eeScheduler->paused() != ps2x::ingame::pausesGame())
+                m_eeScheduler->setPaused(ps2x::ingame::pausesGame());
             const ps2x::ingame::Request request = ps2x::ingame::takeRequest();
             if (request == ps2x::ingame::Request::Restart)
                 ps2x::ingame::relaunchGame();

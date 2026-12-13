@@ -16,7 +16,12 @@ namespace ps2x::ingame
     void open(void *window);
     void close();
     [[nodiscard]] bool isOpen();
-    // Every frame: keeps the panel centred and sized to the window. Cheap when closed.
+    // The game waits while this is true: the full menu, or the compact panel with settings video.menu_pause on.
+    [[nodiscard]] bool pausesGame();
+    // How much the game picture is darkened behind the menu (0 = not at all): the full menu always, the compact panel when
+    // settings video.menu_dim is on.
+    [[nodiscard]] float dimAmount();
+    // Every frame: keeps the panel placed and sized to the window. Cheap when closed.
     void update(void *window);
     [[nodiscard]] Request takeRequest();
     // Starts a second copy of this game process with the same command line and folder (for Restart).

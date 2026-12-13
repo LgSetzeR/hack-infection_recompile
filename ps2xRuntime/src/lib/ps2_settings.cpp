@@ -302,12 +302,12 @@ namespace ps2x::settings
                 Definition renderer{"video", "renderer", "Renderizador",
                                     "Software desenha na CPU. Vulkan desenha na placa de vídeo (paraLLEl-GS, tão fiel "
                                     "quanto o Software) e permite resolução interna maior.",
-                                    Kind::Choice, "software", "PS2X_RENDERER", {"software", "vulkan", "pcsx2"},
-                                    {"Software (CPU)", kHaveVulkan ? "Vulkan (GPU)" : "Vulkan (não incluído nesta build)",
-                                     "PCSX2 GS (GPU)"},
+                                    Kind::Choice, kHaveVulkan ? "vulkan" : "software", "PS2X_RENDERER", {"software", "vulkan"},
+                                    {"Software (CPU)", kHaveVulkan ? "Vulkan (GPU)" : "Vulkan (não incluído nesta build)"},
                                     0, 0, nullptr, false};
-                renderer.choiceEnvironment = {"", "vulkan", "pcsx2"};
-                renderer.choiceAvailable = {true, kHaveVulkan, true};
+                // (The PCSX2 GS backend, PS2X_RENDERER=pcsx2, needs a bridge DLL this port does not build: not offered.)
+                renderer.choiceEnvironment = {"", "vulkan"};
+                renderer.choiceAvailable = {true, kHaveVulkan};
                 add(renderer);
                 Definition scale{"video", "internal_resolution", "Resolução interna",
                                  "Só no Vulkan. 2x e 4x desenham a imagem 2 e 4 vezes maior (detalhe nítido em telas "
@@ -364,6 +364,15 @@ namespace ps2x::settings
                      Kind::Number, "0", "PS2X_POSTFX_SUNRAYS", {}, {}, 0, 100, "Off", true});
                 add({"video", "postfx_vibrance", "Cores vivas",
                      "Realça as cores menos saturadas e dá um pouco mais de contraste, 0 = desligado.", Kind::Number, "0", "PS2X_POSTFX_VIBRANCE", {}, {}, 0, 100, "Off", true});
+                // The in-game menu's compact panel (bottom left, the game in view): pause the game while it is open,
+                // darken the game behind it. The full menu always pauses and darkens.
+                add({"video", "menu_pause", "Pausar o jogo com o painel aberto",
+                     "Desligado, o jogo continua rodando atrás do painel (sem receber os comandos), para ver os efeitos em "
+                     "movimento. Cuidado em batalha.",
+                     Kind::Bool, "false", nullptr, {}, {}, 0, 0, nullptr, true});
+                add({"video", "menu_dim", "Escurecer o jogo atrás do painel",
+                     "Escurece a imagem do jogo enquanto o painel está aberto, para ler melhor as opções.", Kind::Bool,
+                     "false", nullptr, {}, {}, 0, 0, nullptr, true});
                 add({"video", "postfx_ssao", "Oclusão de ambiente (SSAO)",
                      "Escurece cantos e encontros de superfícies usando a profundidade da cena (só no Vulkan). "
                      "Custa um pouco de desempenho, 0 = desligado.",
@@ -554,6 +563,25 @@ namespace ps2x::settings
                 repair.choiceEnvironment = {"1", ""};
                 add(repair);
             }
+            // LOCAL PATCH (.hack//INFECTION): the port's own options (games/dothack, the renderer's HD textures and text).
+            {
+                Definition frameRate{"game", "frame_rate", "Taxa de quadros",
+                                     "60 fps desenha o dobro de quadros com a mesma velocidade de jogo: câmera, personagens e "
+                                     "cenário se movem entre os passos da lógica (que segue a 30, como no PS2). 30 fps é o jogo "
+                                     "como no console.",
+                                     Kind::Choice, "60", "PS2X_DOTHACK_FPS", {"60", "30"}, {"60 fps (suave)", "30 fps (original)"},
+                                     0, 0, nullptr, false};
+                frameRate.choiceEnvironment = {"60", ""};
+                add(frameRate);
+                add({"game", "hd_textures", "Texturas HD",
+                     "Troca as texturas do jogo pelas versões remasterizadas da pasta texturas_hd (personagens, cenários, "
+                     "interface). Desligado mostra as texturas originais do PS2.",
+                     Kind::Bool, "true", nullptr, {}, {}, 0, 0, nullptr, false});
+                add({"game", "hd_text", "Texto HD",
+                     "Diálogos, menus e e-mails com uma fonte vetorial nítida no estilo da série, desenhada na resolução "
+                     "da tela. Desligado usa as letras originais do PS2 (bitmap).",
+                     Kind::Bool, "true", "PS2X_HD_TEXT", {}, {}, 0, 0, nullptr, false});
+            }
             // Saves
             // LOCAL PATCH: saves live in their own "saves" folder next to the launcher (../saves/mc0 from the game folder),
             // not inside the game's files, so they belong to the player, survive a re-setup of the game files and are easy to
@@ -651,6 +679,10 @@ namespace ps2x::settings
             const std::string key = keyOf(definition.section, definition.key);
             const auto inFile = fileValues.find(key);
             std::string value = inFile != fileValues.end() ? inFile->second : definition.defaultValue;
+            // A choice the game no longer offers (renderer = pcsx2 from an older file): the default instead.
+            if (definition.kind == Kind::Choice && !definition.choices.empty() && value != "auto" &&
+                std::find(definition.choices.begin(), definition.choices.end(), value) == definition.choices.end())
+                value = definition.defaultValue;
             if (definition.environment)
             {
                 if (const char *env = std::getenv(definition.environment))
@@ -659,9 +691,11 @@ namespace ps2x::settings
                     value = fromEnvironmentValue(definition, env);
                     s.fromEnvironment[key] = true;
                 }
-                else if (inFile != fileValues.end() || std::strcmp(definition.key, "stereo_repair") == 0)
+                else if (inFile != fileValues.end() || std::strcmp(definition.key, "stereo_repair") == 0 ||
+                         std::strcmp(definition.key, "frame_rate") == 0)
                 {
-                    // (stereo_repair is on by default: its default has to reach the sound code although the file lacks the key.)
+                    // (stereo_repair and frame_rate are on by default: their default has to reach the code although the
+                    // file lacks the key.)
                     const std::string env = environmentValue(definition, value);
                     if (!env.empty())
                         setEnvironment(definition.environment, env);

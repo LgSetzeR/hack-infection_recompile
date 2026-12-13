@@ -307,7 +307,7 @@ index ea00016..1778395 100644
  	if (!hacks.backbuffer_promotion)
  	{
 diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
-index 9f05da8..815283c 100644
+index 9f05da8..abd6383 100644
 --- a/gs/gs_interface.hpp
 +++ b/gs/gs_interface.hpp
 @@ -13,6 +13,7 @@
@@ -318,7 +318,17 @@ index 9f05da8..815283c 100644
  #include <type_traits>
  
  namespace ParallelGS
-@@ -234,6 +235,16 @@ struct Hacks
+@@ -204,6 +205,9 @@ struct GSOptions
+ 	bool dynamic_super_sampling = false; // If super sampling rate can be toggled in-flight.
+ 	bool ordered_super_sampling = true; // Prefers ordered grid. Aids debugging.
+ 	bool super_sampled_textures = false;
++	// LOCAL PATCH (ps2recomp): anisotropic filtering taps (1 = off), known before the shader variants are precompiled,
++	// so the variants actually used (they carry the taps) are compiled ahead instead of stalling the first draws.
++	uint32_t anisotropic = 1;
+ };
+ 
+ // Pragmatic hacks which may or may not be useful.
+@@ -234,6 +238,16 @@ struct Hacks
  	// Can squeeze out more performance on lower powered devices in some cases
  	// where games abuse the GS's fill rate for e.g. ridiculously expensive fogging effects.
  	bool allow_blend_demote = false;
@@ -335,7 +345,7 @@ index 9f05da8..815283c 100644
  };
  
  class SignalInterface
-@@ -281,6 +292,10 @@ public:
+@@ -281,6 +295,10 @@ public:
  	void *map_vram_write(size_t offset, size_t size);
  	void end_vram_write(size_t offset, size_t size);
  	const void *map_vram_read(size_t offset, size_t size);
@@ -346,7 +356,7 @@ index 9f05da8..815283c 100644
  
  	void flush();
  
-@@ -303,6 +318,9 @@ public:
+@@ -303,6 +321,9 @@ public:
  
  	void read_transfer_fifo(void *data, uint32_t num_128b_words);
  
@@ -356,7 +366,7 @@ index 9f05da8..815283c 100644
  private:
  	friend class PageTracker;
  	void flush(PageTrackerFlushFlags flags, FlushReason reason);
-@@ -340,6 +358,17 @@ private:
+@@ -340,6 +361,17 @@ private:
  		uint32_t fifo_readback_128b_size = 0;
  	} transfer_state;
  
@@ -375,7 +385,7 @@ index 9f05da8..815283c 100644
  	void check_pending_transfer();
  	void init_transfer();
 diff --git a/gs/gs_renderer.cpp b/gs/gs_renderer.cpp
-index dbe032d..1734b91 100644
+index dbe032d..5856295 100644
 --- a/gs/gs_renderer.cpp
 +++ b/gs/gs_renderer.cpp
 @@ -10,6 +10,12 @@
@@ -415,7 +425,35 @@ index dbe032d..1734b91 100644
  
  #if defined(__clang__)
  #pragma clang diagnostic ignored "-Wformat-security"
-@@ -1307,6 +1330,11 @@ void GSRenderer::recycle_image_handle(Vulkan::ImageHandle image)
+@@ -566,8 +589,9 @@ void GSRenderer::kick_compilation_tasks()
+ 							cmd->set_specialization_constant(6, feedback.feedback_psm);
+ 							cmd->set_specialization_constant(7, feedback.feedback_cpsm);
+ 
++							// LOCAL PATCH (ps2recomp): with the anisotropic taps every draw uses (see the draw code).
+ 							uint32_t active_flags =
+-									flags | (rates.sample_y ? VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT : 0);
++									flags | aniso_flags | (rates.sample_y ? VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT : 0);
+ 							cmd->set_specialization_constant(5, active_flags);
+ 							cmd->extract_pipeline_state(deferred);
+ 							tasks.push_back(deferred);
+@@ -583,7 +607,7 @@ void GSRenderer::kick_compilation_tasks()
+ 							if (rates.sample_x == 0 && rates.sample_y == 0 && can_potentially_super_sample())
+ 							{
+ 								cmd->set_specialization_constant(
+-									5, flags | VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT);
++									5, flags | aniso_flags | VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT);
+ 								cmd->extract_pipeline_state(deferred);
+ 								tasks.push_back(deferred);
+ 							}
+@@ -844,6 +868,7 @@ bool GSRenderer::init(Vulkan::Device *device_, const GSOptions &options)
+ 	descriptor_timeline = device->request_semaphore(VK_SEMAPHORE_TYPE_TIMELINE);
+ 	init_luts();
+ 
++	set_anisotropic(options.anisotropic, false); // LOCAL PATCH (ps2recomp): before the variants are precompiled
+ 	kick_compilation_tasks();
+ 
+ 	// Reserve 1/3 of our budget to slab-allocate image handles.
+@@ -1307,6 +1332,11 @@ void GSRenderer::recycle_image_handle(Vulkan::ImageHandle image)
  {
  	// Have to defer this until render pass is flushed, since an invalidate doesn't mean the texture is
  	// immune from reuse.
@@ -427,7 +465,7 @@ index dbe032d..1734b91 100644
  	if (Util::is_pow2(image->get_width()) && Util::is_pow2(image->get_height()) &&
  	    image->get_width() <= 1024 && image->get_height() <= 1024)
  	{
-@@ -1353,7 +1381,192 @@ Vulkan::ImageHandle GSRenderer::copy_cached_texture(const Vulkan::Image &img, co
+@@ -1353,7 +1383,192 @@ Vulkan::ImageHandle GSRenderer::copy_cached_texture(const Vulkan::Image &img, co
  	return copy_img;
  }
  
@@ -621,7 +659,7 @@ index dbe032d..1734b91 100644
  {
  	if (!device)
  		return {};
-@@ -1423,7 +1636,214 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
+@@ -1423,7 +1638,214 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
  	barrier.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
  
  	post_image_barriers.push_back(barrier);
@@ -837,7 +875,7 @@ index dbe032d..1734b91 100644
  
  	if (enable_timestamps)
  	{
-@@ -1431,7 +1851,7 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
+@@ -1431,7 +1853,7 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
  		device->register_time_interval("CPU", std::move(start_ts), std::move(end_ts), "create-cached-texture");
  	}
  
@@ -846,7 +884,7 @@ index dbe032d..1734b91 100644
  }
  
  void GSRenderer::allocate_upload_indirection(TextureAnalysis &analysis, TextureUpload &upload)
-@@ -2647,6 +3067,7 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
+@@ -2647,6 +3069,7 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
  	if (bound_texture_has_array)
  		variant_flags |= VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT;
  
@@ -854,7 +892,7 @@ index dbe032d..1734b91 100644
  	cmd.set_specialization_constant(5, variant_flags);
  
  	assert(inst.sampling_rate_x_log2 <= 2);
-@@ -3914,6 +4335,74 @@ void GSRenderer::flush_cache_upload()
+@@ -3914,6 +4337,74 @@ void GSRenderer::flush_cache_upload()
  	for (auto &upload : texture_uploads)
  		upload_texture(upload);
  

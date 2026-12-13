@@ -25,3 +25,6 @@ android/.gradle/
 .idea/__pycache__/
 
 __pycache__/
+
+# Launcher comparison pictures are game imagery: kept local.
+launcher_assets/comparar/

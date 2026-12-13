@@ -584,7 +584,7 @@ if(WIN32)
     # LOCAL PATCH: in-game menu (ps2_ingame_menu.cpp): the launcher page in Microsoft Edge WebView2.
     set(PS2X_WEBVIEW2_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/webview2/build/native" CACHE PATH "WebView2 SDK build/native folder")
     set_source_files_properties(src/lib/ps2_ingame_menu.cpp PROPERTIES INCLUDE_DIRECTORIES "${PS2X_WEBVIEW2_DIR}/include")
-    target_link_libraries(ps2_runtime PUBLIC "${PS2X_WEBVIEW2_DIR}/x64/WebView2LoaderStatic.lib" version shell32 user32)
+    target_link_libraries(ps2_runtime PUBLIC "${PS2X_WEBVIEW2_DIR}/x64/WebView2LoaderStatic.lib" version shell32 user32 shlwapi)
 endif()
 
 # Vulkan renderer: paraLLEl-GS (the GS emulated in Vulkan compute, LGPL-3.0+), built when
@@ -756,34 +756,32 @@ install(DIRECTORY include/
     DESTINATION include
 )
 
-# LOCAL PATCH: Shinobi (PS2 Recomp) Launcher - a settings window that writes game/settings.ini and starts the game.
+# LOCAL PATCH: the .hack//INFECTION launcher - a window that edits settings.ini (the game's own list of settings, so it
+# compiles ps2_settings.cpp too), sets the game's files up from the player's disc image and starts the game.
 if(WIN32 AND NOT PS2X_IS_VITA)
-    # The window shows launcher_assets/launcher.html (the Claude Design page) in Microsoft Edge WebView2.
+    # The window shows launcher_assets/launcher.html (src/launcher_assets, copied next to the program) in Edge WebView2.
     set(PS2X_WEBVIEW2_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/webview2/build/native" CACHE PATH "WebView2 SDK build/native folder")
-    add_executable(ShinobiLauncher WIN32
-        src/launcher/launcher_webview.cpp
+    add_executable(HackLauncher WIN32
+        src/launcher/hack_launcher.cpp
         src/launcher/launcher_iso.cpp
         src/launcher/launcher_settings_map.cpp
         src/launcher/launcher_ini.cpp
+        src/lib/ps2_settings.cpp
     )
-    target_compile_features(ShinobiLauncher PRIVATE cxx_std_20)
-    target_include_directories(ShinobiLauncher PRIVATE "${PS2X_WEBVIEW2_DIR}/include")
-    target_link_libraries(ShinobiLauncher PRIVATE "${PS2X_WEBVIEW2_DIR}/x64/WebView2LoaderStatic.lib"
+    set_target_properties(HackLauncher PROPERTIES OUTPUT_NAME "dothack_launcher")
+    target_compile_features(HackLauncher PRIVATE cxx_std_20)
+    target_include_directories(HackLauncher PRIVATE "${PS2X_WEBVIEW2_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        $<TARGET_PROPERTY:raylib,INTERFACE_INCLUDE_DIRECTORIES>)
+    if(TARGET parallel-gs)
+        target_compile_definitions(HackLauncher PRIVATE PS2X_HAVE_PGS=1) # the Vulkan renderer is in this build
+    endif()
+    target_link_libraries(HackLauncher PRIVATE "${PS2X_WEBVIEW2_DIR}/x64/WebView2LoaderStatic.lib"
         version shlwapi ole32 user32 dwmapi shell32 advapi32)
     if(MSVC)
-        target_compile_options(ShinobiLauncher PRIVATE /utf-8)
+        target_compile_options(HackLauncher PRIVATE /utf-8)
     endif()
-    # The older raylib launcher stays buildable for comparison.
-    add_executable(ShinobiLauncherClassic WIN32 EXCLUDE_FROM_ALL
-        src/launcher/launcher_main.cpp
-        src/launcher/launcher_ini.cpp
-        src/launcher/launcher_win.cpp
-    )
-    target_compile_features(ShinobiLauncherClassic PRIVATE cxx_std_20)
-    target_link_libraries(ShinobiLauncherClassic PRIVATE raylib)
-    if(MSVC)
-        # WIN32 (no console window) but with a plain main(); source is UTF-8 (the hand-seal kanji).
-        target_link_options(ShinobiLauncherClassic PRIVATE /ENTRY:mainCRTStartup)
-        target_compile_options(ShinobiLauncherClassic PRIVATE /utf-8)
-    endif()
+    # The page (also the in-game F1 menu) next to the launcher and the game program.
+    add_custom_command(TARGET HackLauncher POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/../launcher_assets"
+                "$<TARGET_FILE_DIR:HackLauncher>/launcher_assets")
 endif()

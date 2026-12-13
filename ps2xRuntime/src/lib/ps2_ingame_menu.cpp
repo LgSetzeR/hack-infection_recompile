@@ -26,6 +26,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <wrl.h>
 
 #include "WebView2.h"
@@ -53,6 +54,9 @@ namespace ps2x::ingame
         State g_state = State::Idle;
         bool g_open = false;
         bool g_wantOpen = false; // asked to open while still creating
+        // The compact panel (bottom left, the game in view, live settings) or the full page (centred, the game dimmed and
+        // paused). The page switches with "layout\nmode=full|compact"; every opening starts compact.
+        bool g_full = false;
         HWND g_parent = nullptr;
         ComPtr<ICoreWebView2Controller> g_controller;
         ComPtr<ICoreWebView2> g_view;
@@ -87,6 +91,12 @@ namespace ps2x::ingame
             for (const char *candidate : {"launcher_assets/launcher.html", "../launcher_assets/launcher.html"})
                 if (fs::exists(candidate, ec))
                     return fs::absolute(candidate, ec);
+            // Next to the game program (a build folder or a release's bin), or one folder above it.
+            wchar_t exe[MAX_PATH] = {};
+            GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            for (const fs::path &dir : {fs::path(exe).parent_path(), fs::path(exe).parent_path().parent_path()})
+                if (fs::exists(dir / "launcher_assets" / "launcher.html", ec))
+                    return dir / "launcher_assets" / "launcher.html";
             return fs::path();
         }
 
@@ -108,11 +118,29 @@ namespace ps2x::ingame
             };
         }
 
+        // The with/without pictures next to the page (launcher_assets/comparar), by file name, as a JSON list.
+        std::string comparisonFiles(const fs::path &page)
+        {
+            std::string out = "[";
+            std::error_code ec;
+            for (const auto &entry : fs::directory_iterator(page.parent_path() / "comparar", ec))
+            {
+                const std::string name = entry.path().filename().string();
+                const std::string ext = entry.path().extension().string();
+                if ((ext != ".jpg" && ext != ".png" && ext != ".webp") || name.find_first_of("\"\\") != std::string::npos)
+                    continue;
+                out += (out.size() > 1 ? ",\"" : "\"") + name + "\"";
+            }
+            return out + "]";
+        }
+
         std::string initScript()
         {
             std::ostringstream js;
-            js << "window.__launcherInit={" << launcher::pageValues(settingGet(), false)
-               << ",music:null,muted:true,ingame:true,restart:" << (ps2x::settings::restartNeeded() ? "true" : "false") << "};";
+            js << "window.__launcherInit={" << launcher::pageValues(settingGet())
+               << ",music:null,muted:true,ingame:true,layout:\"" << (g_full ? "full" : "compact") << "\""
+               << ",compare:" << comparisonFiles(pagePath())
+               << ",restart:" << (ps2x::settings::restartNeeded() ? "true" : "false") << "};";
             return js.str();
         }
 
@@ -127,10 +155,12 @@ namespace ps2x::ingame
         {
             const launcher::SettingSet set = [](const char *section, const char *key, const std::string &value)
             { ps2x::settings::set(section, key, value); };
-            launcher::applyPageValues(values, settingGet(), set);
+            launcher::applyPageValues(values, set);
             ps2x::settings::save();
             return ps2x::settings::restartNeeded();
         }
+
+        void layout();
 
         void onMessage(const std::string &message)
         {
@@ -155,6 +185,12 @@ namespace ps2x::ingame
             }
             else if (command == "quit")
                 g_request = Request::Quit;
+            else if (command == "layout")
+            {
+                g_full = values["mode"] == "full";
+                g_lastBounds = RECT{};
+                layout();
+            }
             else if (command == "openfolder")
             {
                 std::error_code ec;
@@ -162,7 +198,8 @@ namespace ps2x::ingame
             }
         }
 
-        // The panel: the page's 1000 x 640 layout, as large as 88% of the window allows, centred.
+        // Full: the page's 1120 x 700 layout, as large as 90% of the window allows, centred. Compact: a 380-pixel-wide
+        // column in the bottom-left corner, scaled with the window's height, so the game stays in view.
         void layout()
         {
             if (!g_controller || !g_parent)
@@ -172,11 +209,26 @@ namespace ps2x::ingame
             const double cw = client.right - client.left, ch = client.bottom - client.top;
             if (cw < 50 || ch < 50)
                 return;
-            const double scale = std::min(cw * 0.88 / 1000.0, ch * 0.88 / 640.0);
-            const int w = static_cast<int>(1000.0 * scale), h = static_cast<int>(640.0 * scale);
-            RECT bounds{static_cast<LONG>((cw - w) / 2), static_cast<LONG>((ch - h) / 2), 0, 0};
-            bounds.right = bounds.left + w;
-            bounds.bottom = bounds.top + h;
+            double scale = 1.0;
+            RECT bounds{};
+            if (g_full)
+            {
+                scale = std::min(cw * 0.9 / 1120.0, ch * 0.9 / 700.0);
+                const int w = static_cast<int>(1120.0 * scale), h = static_cast<int>(700.0 * scale);
+                bounds = RECT{static_cast<LONG>((cw - w) / 2), static_cast<LONG>((ch - h) / 2), 0, 0};
+                bounds.right = bounds.left + w;
+                bounds.bottom = bounds.top + h;
+            }
+            else
+            {
+                scale = std::clamp(ch / 1000.0, 0.62, 1.6);
+                const double margin = 14.0 * scale;
+                const int w = static_cast<int>(std::min(380.0 * scale, cw * 0.45));
+                const int h = static_cast<int>(std::min(640.0 * scale, ch - 2.0 * margin));
+                bounds = RECT{static_cast<LONG>(margin), static_cast<LONG>(ch - margin - h), 0, 0};
+                bounds.right = bounds.left + w;
+                bounds.bottom = bounds.top + h;
+            }
             if (std::memcmp(&bounds, &g_lastBounds, sizeof(RECT)) == 0)
                 return;
             g_lastBounds = bounds;
@@ -225,7 +277,7 @@ namespace ps2x::ingame
                 std::fprintf(stderr, "[menu] the window thread is not single-threaded COM; the menu may not open\n");
             wchar_t local[MAX_PATH] = {};
             SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, local);
-            const std::wstring dataDir = std::wstring(local) + L"\\ShinobiLauncher\\WebView2Game";
+            const std::wstring dataDir = std::wstring(local) + L"\\DotHackLauncher\\WebView2Game";
             const HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
                 nullptr, dataDir.c_str(), nullptr,
                 Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
@@ -253,13 +305,13 @@ namespace ps2x::ingame
                                               g_controller->put_IsVisible(FALSE);
                                               ComPtr<ICoreWebView2Controller2> controller2;
                                               if (SUCCEEDED(g_controller.As(&controller2)))
-                                                  controller2->put_DefaultBackgroundColor({255, 0x16, 0x16, 0x1a});
+                                                  controller2->put_DefaultBackgroundColor({255, 0x05, 0x0c, 0x16});
                                               ComPtr<ICoreWebView2Settings> settings;
                                               g_view->get_Settings(&settings);
                                               settings->put_AreDefaultContextMenusEnabled(FALSE);
                                               settings->put_IsStatusBarEnabled(FALSE);
                                               settings->put_IsZoomControlEnabled(FALSE);
-                                              settings->put_AreDevToolsEnabled(std::getenv("SHINOBI_LAUNCHER_DEVTOOLS") ? TRUE : FALSE);
+                                              settings->put_AreDevToolsEnabled(std::getenv("HACK_LAUNCHER_DEVTOOLS") ? TRUE : FALSE);
                                               EventRegistrationToken token;
                                               g_view->add_WebMessageReceived(
                                                   Callback<ICoreWebView2WebMessageReceivedEventHandler>(
@@ -270,6 +322,40 @@ namespace ps2x::ingame
                                                           {
                                                               onMessage(narrow(text));
                                                               CoTaskMemFree(text);
+                                                          }
+                                                          return S_OK;
+                                                      })
+                                                      .Get(),
+                                                  &token);
+                                              // Test aid: PS2X_MENU_SHOT=<file.png> saves a picture of the page 2.5 s after
+                                              // each load (it runs on its own window thread, so a timer queue thread posts it).
+                                              g_view->add_NavigationCompleted(
+                                                  Callback<ICoreWebView2NavigationCompletedEventHandler>(
+                                                      [](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *) -> HRESULT
+                                                      {
+                                                          if (const char *shot = std::getenv("PS2X_MENU_SHOT"))
+                                                          {
+                                                              if (const char *js = std::getenv("PS2X_MENU_JS"))
+                                                                  g_view->ExecuteScript(widen(js).c_str(), nullptr);
+                                                              SetTimer(g_parent, 0x4D53, 2500, [](HWND hwnd, UINT, UINT_PTR id, DWORD) {
+                                                                  KillTimer(hwnd, id);
+                                                                  if (!g_view)
+                                                                      return;
+                                                                  ComPtr<IStream> stream;
+                                                                  if (FAILED(SHCreateStreamOnFileEx(widen(std::getenv("PS2X_MENU_SHOT")).c_str(),
+                                                                                                    STGM_CREATE | STGM_WRITE, FILE_ATTRIBUTE_NORMAL, TRUE,
+                                                                                                    nullptr, &stream)))
+                                                                      return;
+                                                                  g_view->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, stream.Get(),
+                                                                                         Callback<ICoreWebView2CapturePreviewCompletedHandler>(
+                                                                                             [stream](HRESULT) -> HRESULT
+                                                                                             {
+                                                                                                 stream->Commit(STGC_DEFAULT);
+                                                                                                 std::fprintf(stderr, "[menu] picture saved\n");
+                                                                                                 return S_OK;
+                                                                                             })
+                                                                                             .Get());
+                                                              });
                                                           }
                                                           return S_OK;
                                                       })
@@ -301,6 +387,7 @@ namespace ps2x::ingame
             return;
         g_open = true;
         g_wantOpen = true;
+        g_full = false;
         ps2x::settings::setInputBlocked(true);
         std::fprintf(stderr, "[menu] open\n");
         if (g_state == State::Idle)
@@ -326,6 +413,18 @@ namespace ps2x::ingame
     bool isOpen()
     {
         return g_open;
+    }
+
+    bool pausesGame()
+    {
+        return g_open && (g_full || ps2x::settings::getBool("video", "menu_pause"));
+    }
+
+    float dimAmount()
+    {
+        if (!g_open)
+            return 0.0f;
+        return g_full ? 0.6f : ps2x::settings::getBool("video", "menu_dim") ? 0.45f : 0.0f;
     }
 
     void update(void *window)
@@ -368,6 +467,8 @@ namespace ps2x::ingame
     void open(void *) {}
     void close() {}
     bool isOpen() { return false; }
+    bool pausesGame() { return false; }
+    float dimAmount() { return 0.0f; }
     void update(void *) {}
     Request takeRequest() { return Request::None; }
     bool relaunchGame() { return false; }

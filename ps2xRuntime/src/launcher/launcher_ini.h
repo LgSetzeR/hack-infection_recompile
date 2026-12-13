@@ -1,4 +1,4 @@
-// Shinobi launcher: a small INI editor that keeps the file's comments, order and unknown keys (game/settings.ini is
+// Launcher: a small INI editor that keeps the file's comments, order and unknown keys (settings.ini is
 // also written by the game's own F1 menu).
 #pragma once
 
