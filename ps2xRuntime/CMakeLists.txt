@@ -784,4 +784,8 @@ if(WIN32 AND NOT PS2X_IS_VITA)
     add_custom_command(TARGET HackLauncher POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/../launcher_assets"
                 "$<TARGET_FILE_DIR:HackLauncher>/launcher_assets")
+    # Translated subtitles (games/dothack/dothack_subtitles.cpp reads legendas/<language>.tsv next to the program).
+    add_custom_command(TARGET HackLauncher POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/../legendas"
+                "$<TARGET_FILE_DIR:HackLauncher>/legendas")
 endif()

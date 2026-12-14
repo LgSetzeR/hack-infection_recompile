@@ -279,6 +279,7 @@ namespace
         const std::wstring music = musicUrl();
         js << ",music:" << (music.empty() ? std::string("null") : jsonString(narrow(music)))
            << ",muted:" << (truthy(g_mine.get("launcher", "music_muted", "false")) ? "true" : "false")
+           << ",mode:" << jsonString(g_mine.get("launcher", "mode", "simple"))
            << ",iso:" << jsonString(g_mine.get("game", "iso", ""))
            << ",savesDir:" << jsonString(narrow(savesFolder().wstring()))
            << ",gameDir:" << jsonString(narrow(g_gameDir.wstring()))
@@ -444,6 +445,16 @@ namespace
         {
             g_mine.set("launcher", "music_muted", values["muted"] == "1" ? "true" : "false");
             g_mine.save((g_root / "launcher.ini").string());
+        }
+        else if (command == "pref")
+        {
+            // The page's look (simple / advanced), kept in launcher.ini.
+            const std::string mode = values["mode"];
+            if (mode == "simple" || mode == "advanced")
+            {
+                g_mine.set("launcher", "mode", mode);
+                g_mine.save((g_root / "launcher.ini").string());
+            }
         }
         else if (command == "minimize")
             ShowWindow(g_hwnd, SW_MINIMIZE);

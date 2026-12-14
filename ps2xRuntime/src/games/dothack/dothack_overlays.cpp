@@ -35,6 +35,7 @@ void ps2xDothackVu0SelfTest(uint8_t *rdram, PS2Runtime *runtime); // dothack_vu0
 void ps2xDothackVu0LiveCompare(PS2Runtime &runtime);
 void ps2xDothackVu0StubSelect(PS2Runtime &runtime);
 void ps2xDothackTextInstall(PS2Runtime &runtime); // dothack_text.cpp (LOCAL PATCH: HD text)
+void ps2xDothackSubtitlesInstall(PS2Runtime &runtime, uint8_t *rdram); // dothack_subtitles.cpp (LOCAL PATCH)
 #include "runtime/gs/gs_hud_layout.h"
 
 float ps2xWidescreenFactor(); // ps2_runtime.cpp
@@ -1970,6 +1971,8 @@ namespace
         // ccHeap::InitFirst mallocs one ~25 MB pool from the end of the program; the runtime heap must reach the
         // bottom of the main thread's stack (32 KB at the top of RAM) like the kernel's.
         g_ps2GuestHeapEndOverride = 0x01FF8000u;
+        // Translated subtitles: their copies take the top 512 KB of that heap (only when a translation is on).
+        ps2xDothackSubtitlesInstall(runtime, runtime.memory().getRDRAM());
         g_ps2EeSuspendNoNest = true;
         g_ps2EeNoTimeSlice = true;
         if (std::getenv("PS2X_DOTHACK_PCMDUMP") && !g_origSewordCmd2)

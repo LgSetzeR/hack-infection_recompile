@@ -581,7 +581,19 @@ namespace ps2x::settings
                      "Diálogos, menus e e-mails com uma fonte vetorial nítida no estilo da série, desenhada na resolução "
                      "da tela. Desligado usa as letras originais do PS2 (bitmap).",
                      Kind::Bool, "true", "PS2X_HD_TEXT", {}, {}, 0, 0, nullptr, false});
+                // LOCAL PATCH: translated subtitles (games/dothack/dothack_subtitles.cpp, legendas/<value>.tsv). The US
+                // disc has no Japanese text and its font no kana or kanji: Japanese is listed but not available.
+                Definition subtitles{"game", "subtitles", "Legendas",
+                                     "Idioma de todos os textos do jogo (diálogos, menus, e-mails, fórum). A tradução usa o "
+                                     "Texto HD para os acentos. Vale ao reiniciar o jogo.",
+                                     Kind::Choice, "en", nullptr, {"en", "pt-BR", "ja"},
+                                     {"English", "Português (Brasil)", "日本語"}, 0, 0, nullptr, false};
+                subtitles.choiceAvailable = {true, true, false};
+                add(subtitles);
             }
+            // LOCAL PATCH: language of the launcher and the F1 menu ("ask": the launcher asks on its first start).
+            add({"interface", "language", "Idioma da interface", "Idioma do launcher e do menu F1.", Kind::Choice, "ask",
+                 nullptr, {"ask", "en", "pt"}, {"Perguntar", "English", "Português"}, 0, 0, nullptr, true});
             // Saves
             // LOCAL PATCH: saves live in their own "saves" folder next to the launcher (../saves/mc0 from the game folder),
             // not inside the game's files, so they belong to the player, survive a re-setup of the game files and are easy to

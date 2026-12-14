@@ -38,6 +38,9 @@
 #include "stb_truetype.h"
 #endif
 
+int dothackSubtitleCodepoint(int index); // dothack_subtitles.cpp
+uint32_t dothackSubtitleTranslate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t p);
+
 namespace
 {
     PS2Runtime::RecompiledFunction g_origExtract = nullptr;
@@ -229,7 +232,7 @@ namespace
         font->sheet[1] = font->sheet[0];
         for (int i = 0; i < kAsciiGlyphs; i++)
         {
-            const int cp = 0x20 + i;
+            const int cp = dothackSubtitleCodepoint(i);
             font->has[i] = cp == ' ' || stbtt_FindGlyphIndex(&font->info, cp) != 0;
             int adv = 0, lsb = 0;
             stbtt_GetCodepointHMetrics(&font->info, cp, &adv, &lsb);
@@ -414,7 +417,7 @@ namespace
                 const float penX = (g.x + (slot - exact) * 0.5f) * S - x0;
                 const int ix = int(std::floor(penX));
                 const int phase = std::clamp(int((penX - ix) * 4.0f), 0, 3);
-                auto bm = font.glyph(type, 0x20 + g.idx, phase);
+                auto bm = font.glyph(type, dothackSubtitleCodepoint(g.idx), phase);
                 const int ox = ix + bm->x0, oy = int(std::lround(ft.baseline * S)) + bm->y0;
                 for (int y = std::max(0, -oy); y < bm->h && oy + y < bh; y++)
                     for (int x = std::max(0, -ox); x < bm->w && ox + x < lw; x++)
@@ -584,6 +587,12 @@ namespace
         {
             g_origExtract(rdram, ctx, runtime);
             return;
+        }
+        // Translated subtitles: the page is built from the translated copy (dothack_subtitles.cpp).
+        {
+            const uint32_t p = GPR_U32(ctx, 5), q = dothackSubtitleTranslate(rdram, ctx, runtime, p);
+            if (q != p)
+                SET_GPR_U32(ctx, 5, q);
         }
         // The string may be in the scratchpad (the field menu builds its lists there).
         const uint32_t self = GPR_U32(ctx, 4) & 0x01FFFFFFu, str = GPR_U32(ctx, 5), ret = GPR_U32(ctx, 31);
