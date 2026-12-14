@@ -40,6 +40,7 @@ namespace ps2x::hud
         uint32_t fbp[2] = {0, 0};      // FRAME FBP
         uint32_t tbp[2] = {0, 0};      // TEX0 TBP0
         uint32_t width[2] = {640, 640}; // FRAME FBW * 64
+        uint16_t scissor[2][4] = {{0, 2047, 0, 2047}, {0, 2047, 0, 2047}}; // SCISSOR x0 x1 y0 y1, window pixels
         uint64_t tick = 0;              // vsync count, for PS2X_WIDESCREEN_HUD_TRACE
     };
 

@@ -1148,6 +1148,10 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
             hudState.width[i] = m_ctx[i].frame.fbw * 64u;
             hudState.fbp[i] = m_ctx[i].frame.fbp;
             hudState.tbp[i] = m_ctx[i].tex0.tbp0;
+            hudState.scissor[i][0] = m_ctx[i].scissor.x0;
+            hudState.scissor[i][1] = m_ctx[i].scissor.x1;
+            hudState.scissor[i][2] = m_ctx[i].scissor.y0;
+            hudState.scissor[i][3] = m_ctx[i].scissor.y1;
         }
         data = ps2x::hud::apply(GifArbiter::dispatchingPath(), data, sizeBytes, hudState, m_hudScratch);
         ps2x::hud::collectMask(GifArbiter::dispatchingPath(), data, sizeBytes, hudState); // LOCAL PATCH: post effects

@@ -33,6 +33,8 @@ namespace ps2x::hud
             uint32_t offset;
             uint16_t x;
             uint16_t ofx;
+            int32_t sx; // screen position, 12.4 (the HUD mask marks each primitive's own box)
+            int32_t sy;
         };
 
         // The vertices between two PRIM writes, decided together so a quad is never torn apart.
@@ -49,6 +51,7 @@ namespace ps2x::hud
             uint32_t tbp = 0;
             uint32_t z0 = UINT32_MAX; // depth range and primitive type (for the trace and the Rule)
             uint32_t z1 = 0;
+            uint16_t scissor[4] = {0, 2047, 0, 2047}; // SCISSOR when the run began: what of it can reach the frame
             uint8_t prim = 0;
             bool tme = false;
             bool hud = true;
@@ -87,6 +90,7 @@ namespace ps2x::hud
                     run.tbp = state.tbp[ctx];
                     run.tme = state.prmodeCont ? state.primTme : state.prmodeTme;
                     run.prim = primType;
+                    std::memcpy(run.scissor, state.scissor[ctx], sizeof(run.scissor));
                     run.hud = run.tme ? run.tbp >= g_rule.minTextureBase : g_rule.untexturedHud;
                     runs.push_back(run);
                     open = true;
@@ -102,7 +106,7 @@ namespace ps2x::hud
                 run.z1 = std::max(run.z1, z);
                 if (z < g_rule.minZ)
                     run.hud = false;
-                vertices.push_back({offset, x, state.ofx[ctx]});
+                vertices.push_back({offset, x, state.ofx[ctx], screenX, screenY});
                 ++run.count;
             }
 
@@ -134,6 +138,10 @@ namespace ps2x::hud
                 case 0x40:   // SCISSOR_1
                 case 0x41:   // SCISSOR_2
                     scissors.push_back({offset, value, state.fbp[address - 0x40u], state.width[address - 0x40u]});
+                    state.scissor[address - 0x40u][0] = static_cast<uint16_t>(value & 0x7FFu);
+                    state.scissor[address - 0x40u][1] = static_cast<uint16_t>((value >> 16) & 0x7FFu);
+                    state.scissor[address - 0x40u][2] = static_cast<uint16_t>((value >> 32) & 0x7FFu);
+                    state.scissor[address - 0x40u][3] = static_cast<uint16_t>((value >> 48) & 0x7FFu);
                     break;
                 case 0x18:   // XYOFFSET_1
                 case 0x19:   // XYOFFSET_2
@@ -406,12 +414,67 @@ namespace ps2x::hud
                 std::fill(buffer->cells.begin(), buffer->cells.end(), 0);
             }
             buffer->width = std::max(buffer->width, run.width);
-            const int32_t x0 = std::max(run.x0 / 16, 0), x1 = std::min(run.x1 / 16, static_cast<int32_t>(kMaskW * kMaskCell) - 1);
-            const int32_t y0 = std::max(run.y0 / 16, 0), y1 = std::min(run.y1 / 16, static_cast<int32_t>(kMaskH * kMaskCell) - 1);
-            for (int32_t cy = y0 / static_cast<int32_t>(kMaskCell); cy <= y1 / static_cast<int32_t>(kMaskCell); ++cy)
-                for (int32_t cx = x0 / static_cast<int32_t>(kMaskCell); cx <= x1 / static_cast<int32_t>(kMaskCell); ++cx)
-                    buffer->cells[size_t(cy) * kMaskW + cx] = 1;
-            buffer->height = std::max<uint32_t>(buffer->height, static_cast<uint32_t>(y1 + 1));
+            // Each primitive marks its own box (a run of sprites can be labels spread over the whole frame: the run's
+            // box turned the post effects off over half of it), and only what the SCISSOR lets through (the field
+            // minimap draws tiles far wider than its window and lets the scissor cut them).
+            const auto mark = [&](int32_t ax0, int32_t ax1, int32_t ay0, int32_t ay1)
+            {
+                const int32_t x0 = std::max({ax0 / 16, 0, static_cast<int32_t>(run.scissor[0])});
+                const int32_t x1 = std::min({ax1 / 16, static_cast<int32_t>(kMaskW * kMaskCell) - 1, static_cast<int32_t>(run.scissor[1])});
+                const int32_t y0 = std::max({ay0 / 16, 0, static_cast<int32_t>(run.scissor[2])});
+                const int32_t y1 = std::min({ay1 / 16, static_cast<int32_t>(kMaskH * kMaskCell) - 1, static_cast<int32_t>(run.scissor[3])});
+                if (x0 > x1 || y0 > y1)
+                    return;
+                for (int32_t cy = y0 / static_cast<int32_t>(kMaskCell); cy <= y1 / static_cast<int32_t>(kMaskCell); ++cy)
+                    for (int32_t cx = x0 / static_cast<int32_t>(kMaskCell); cx <= x1 / static_cast<int32_t>(kMaskCell); ++cx)
+                        buffer->cells[size_t(cy) * kMaskW + cx] = 1;
+                buffer->height = std::max<uint32_t>(buffer->height, static_cast<uint32_t>(y1 + 1));
+            };
+            const auto markVertices = [&](std::initializer_list<uint32_t> indices)
+            {
+                int32_t ax0 = INT32_MAX, ax1 = INT32_MIN, ay0 = INT32_MAX, ay1 = INT32_MIN;
+                for (uint32_t index : indices)
+                {
+                    const Vertex &v = vertices[run.first + index];
+                    ax0 = std::min(ax0, v.sx);
+                    ax1 = std::max(ax1, v.sx);
+                    ay0 = std::min(ay0, v.sy);
+                    ay1 = std::max(ay1, v.sy);
+                }
+                mark(ax0, ax1, ay0, ay1);
+            };
+            const uint32_t n = run.count;
+            switch (run.prim)
+            {
+            case 0: // points
+                for (uint32_t i = 0; i < n; ++i)
+                    markVertices({i});
+                break;
+            case 1: // lines
+            case 6: // sprites
+                for (uint32_t i = 0; i + 1u < n; i += 2u)
+                    markVertices({i, i + 1u});
+                break;
+            case 2: // line strip
+                for (uint32_t i = 0; i + 1u < n; ++i)
+                    markVertices({i, i + 1u});
+                break;
+            case 3: // triangles
+                for (uint32_t i = 0; i + 2u < n; i += 3u)
+                    markVertices({i, i + 1u, i + 2u});
+                break;
+            case 4: // triangle strip
+                for (uint32_t i = 0; i + 2u < n; ++i)
+                    markVertices({i, i + 1u, i + 2u});
+                break;
+            case 5: // triangle fan
+                for (uint32_t i = 1; i + 1u < n; ++i)
+                    markVertices({0u, i, i + 1u});
+                break;
+            default:
+                mark(run.x0, run.x1, run.y0, run.y1);
+                break;
+            }
         }
     }
 
