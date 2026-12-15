@@ -23,6 +23,15 @@
 #include <thread>
 #include <string>
 #include <vector>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h> // GetModuleFileNameW (shader_lists next to the program)
+#endif
 
 extern std::atomic<bool> g_ps2PostfxDepthWanted;                            // ps2_runtime.cpp
 void ps2PostfxPutDepth(const float *depth, uint32_t width, uint32_t height); // ps2_runtime.cpp
@@ -262,6 +271,45 @@ namespace ps2x::pgs
                 {
                     std::error_code ec; // an old file from the builds that wrote one by default
                     std::filesystem::remove(ps2x::settings::filePath().parent_path() / "vulkan_cache.bin", ec);
+                }
+                // LOCAL PATCH: shader lists per graphics profile (iso/shaders/shaders_ss<rate>_af<taps>_<build>.bin): what
+                // the game used with these settings is compiled before it starts (parallel-gs precompile_pipeline_list).
+                // PS2X_PGS_SHADER_DIR=off disables them.
+                {
+                    const char *dirEnv = std::getenv("PS2X_PGS_SHADER_DIR");
+                    if (!dirEnv || std::strcmp(dirEnv, "off") != 0)
+                    {
+                        std::error_code dirEc;
+                        const std::filesystem::path dir = dirEnv && *dirEnv ? std::filesystem::path(dirEnv)
+                                                                            : ps2x::settings::filePath().parent_path() / "shaders";
+                        std::filesystem::create_directories(dir, dirEc);
+                        const std::string dirStr = dir.string();
+                        // The lists shipped with the game (src/shader_lists, copied next to the program).
+                        std::filesystem::path seedDir = ps2x::settings::filePath().parent_path() / ".." / "shader_lists";
+#if defined(_WIN32)
+                        wchar_t exe[1024] = {};
+                        if (GetModuleFileNameW(nullptr, exe, 1024) &&
+                            std::filesystem::is_directory(std::filesystem::path(exe).parent_path() / "shader_lists", dirEc))
+                            seedDir = std::filesystem::path(exe).parent_path() / "shader_lists";
+#endif
+                        const std::string seedStr = seedDir.string();
+#if defined(_WIN32)
+                        _putenv_s("PS2X_PGS_SHADER_DIR", dirStr.c_str());
+                        if (!std::getenv("PS2X_PGS_SHADER_SEED_DIR"))
+                            _putenv_s("PS2X_PGS_SHADER_SEED_DIR", seedStr.c_str());
+#else
+                        setenv("PS2X_PGS_SHADER_DIR", dirStr.c_str(), 1);
+                        setenv("PS2X_PGS_SHADER_SEED_DIR", seedStr.c_str(), 0);
+#endif
+                    }
+                    else
+                    {
+#if defined(_WIN32)
+                        _putenv_s("PS2X_PGS_SHADER_DIR", "");
+#else
+                        unsetenv("PS2X_PGS_SHADER_DIR");
+#endif
+                    }
                 }
                 std::vector<uint8_t> blob;
                 if (!s.pipelineCacheFile.empty())

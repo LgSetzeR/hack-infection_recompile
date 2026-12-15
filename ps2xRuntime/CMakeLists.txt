@@ -784,6 +784,12 @@ if(WIN32 AND NOT PS2X_IS_VITA)
     add_custom_command(TARGET HackLauncher POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/../launcher_assets"
                 "$<TARGET_FILE_DIR:HackLauncher>/launcher_assets")
+    # Shader lists per graphics profile (parallel-gs precompile_pipeline_list reads shader_lists/ next to the program).
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../shader_lists")
+        add_custom_command(TARGET HackLauncher POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/../shader_lists"
+                    "$<TARGET_FILE_DIR:HackLauncher>/shader_lists")
+    endif()
     # Translated subtitles (games/dothack/dothack_subtitles.cpp reads legendas/<language>.tsv next to the program).
     add_custom_command(TARGET HackLauncher POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/../legendas"
