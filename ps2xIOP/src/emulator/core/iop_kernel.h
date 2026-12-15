@@ -43,6 +43,7 @@ namespace ps2x::iop::detail
         uint32_t waitBits = 0;
         uint32_t waitMode = 0;
         uint32_t waitResultAddress = 0;
+        bool midRun = false; // LOCAL PATCH: its last time slice ended while it was running (it did not block or yield)
         int wakeupCount = 0;
     };
 
@@ -120,5 +121,12 @@ namespace ps2x::iop::detail
         uint32_t m_nextEventFlagId = 1;
         uint32_t m_nextMailboxId = 1;
         IopThread *m_currentThread = nullptr;
+        // LOCAL PATCH: the thread whose time slice ended while it could still run (it did not block or yield): it keeps
+        // the CPU at the next slice unless a thread of higher priority is ready (-1: none).
+        int m_continueThreadId = -1;
+
+    public:
+        // LOCAL PATCH: a thread was cut off by the end of a time slice in the middle of its work.
+        [[nodiscard]] bool hasMidRunThread() const;
     };
 }

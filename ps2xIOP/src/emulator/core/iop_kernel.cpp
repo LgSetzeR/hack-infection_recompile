@@ -28,6 +28,7 @@ namespace ps2x::iop::detail
     void IopKernel::reset()
     {
         m_threads.clear();
+        m_continueThreadId = -1;
         m_semaphores.clear();
         m_eventFlags.clear();
         m_mailboxes.clear();
@@ -887,7 +888,21 @@ namespace ps2x::iop::detail
                 next = &thread;
         }
         if (next == nullptr)
+        {
+            m_continueThreadId = -1;
             return nullptr;
+        }
+        // LOCAL PATCH: the IOP kernel does not time-slice. A running thread keeps the CPU until it blocks, yields or a
+        // thread of higher priority becomes ready; one of equal priority woken meanwhile (an interrupt handler's
+        // iWakeupThread) waits its turn. Picking afresh at every slice let such a thread cut into another's work,
+        // which IOP code written for a non-preemptive kernel does not guard against.
+        if (m_continueThreadId >= 0)
+        {
+            const auto it = m_threads.find(m_continueThreadId);
+            if (it != m_threads.end() && it->second.state == IopThreadState::Ready && !(next->priority < it->second.priority))
+                next = &it->second;
+            m_continueThreadId = -1;
+        }
 
         m_currentThread = next;
         next->state = IopThreadState::Running;
@@ -912,9 +927,24 @@ namespace ps2x::iop::detail
         if (thread.cpu.pc == returnSentinel || thread.cpu.stopped)
             thread.state = IopThreadState::Dormant;
         else if (thread.state == IopThreadState::Running)
+        {
             thread.state = IopThreadState::Ready;
+            thread.midRun = !thread.cpu.yielded;
+            if (thread.midRun)
+                m_continueThreadId = thread.id;
+        }
+        else
+            thread.midRun = false;
         m_currentThread = nullptr;
         cleanupDeadThreads();
+    }
+
+    bool IopKernel::hasMidRunThread() const
+    {
+        for (const auto &[id, thread] : m_threads)
+            if (thread.midRun && thread.state == IopThreadState::Ready)
+                return true;
+        return false;
     }
 
     void IopKernel::cleanupDeadThreads()

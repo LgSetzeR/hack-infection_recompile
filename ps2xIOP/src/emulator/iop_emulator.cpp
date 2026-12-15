@@ -1162,6 +1162,14 @@ namespace ps2x::iop::detail
     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
     {
         m_impl->flushPendingEeCycles();
+        // LOCAL PATCH: the server function runs here and now, but on the IOP it runs in the RPC server thread, which
+        // waits for its turn. A thread cut off by the end of a time slice in the middle of its work finishes it first:
+        // .hack's sound commands (key on/off) ran while MODHSYN's tick thread was halfway through unlinking a voice,
+        // the voice list was left circular and the tick thread looped forever (the IOP never idled again and the game
+        // fell to 20-40 fps in fields with sequenced music). At most ~0.5 ms of IOP time: a thread that polls without
+        // blocking is always "in the middle", and waiting on it at every call slowed the game thread down.
+        for (uint32_t i = 0; i < 16u && m_impl->kernel.hasMidRunThread(); ++i)
+            m_impl->runCycles(1024u);
         return m_impl->rpc.handleRpc(request, *m_impl);
     }
 
