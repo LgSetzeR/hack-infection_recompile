@@ -19,6 +19,7 @@ namespace ps2x::hud
         uint32_t minZ = 0xFFFFu;      // every HUD vertex has at least this Z
         uint32_t minTextureBase = 0;  // HUD textures sit at or above this TBP0 (frame buffers below)
         bool untexturedHud = true;    // untextured primitives can be HUD
+        bool flatHud = false;         // HUD keeps one depth: a piece whose Z varies is a 3D model drawn on a HUD path
         // The edges layout moves each piece of HUD (the vertices between two PRIM writes) whole to
         // the left side when its middle is left of edgeSplit, else to the right side. A piece at
         // least panelWidth wide is a menu panel: then everything is centred for a few vsyncs.
@@ -62,6 +63,10 @@ namespace ps2x::hud
     void loginLayout(bool login);
     // LOCAL PATCH: a movie frame was decoded at this vsync: movies stay 4:3 between bars.
     void noteMovieFrame(uint64_t tick);
+    // LOCAL PATCH: a screen laid out as one 4:3 block (the name entry, drawn by desktop.prg) ran at this vsync: while it
+    // is up every piece of UI is centred together, without the desktop's icon column (the cursor feather passing over
+    // the left letters went to the screen edge while the letters stayed in the middle).
+    void noteCentredScreen(uint64_t tick);
 
     // LOCAL PATCH: HUD mask for the window's post effects (depth of field and ambient occlusion must not touch the HUD,
     // which writes no depth). The game's rule (also at 4:3), then every packet is checked while the window wants the

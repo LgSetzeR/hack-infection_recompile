@@ -81,6 +81,7 @@ namespace
         int outScale = 1;   // the image handed to the renderer: one texel per sample it takes
         float xscale = 0.8f;
         float advance[3][kAsciiGlyphs] = {}; // in page pixels, per type
+        int16_t origTrim[3][kAsciiGlyphs] = {}; // the game's own trims (before they were rewritten)
         bool has[kAsciiGlyphs] = {};
         std::vector<uint8_t> sheet[3];       // copies of the game's fonts (symbols are drawn from them)
         std::mutex cacheLock;
@@ -248,6 +249,7 @@ namespace
             {
                 if (!font->has[i])
                     continue;
+                std::memcpy(&font->origTrim[t][i], rdram + ft.trims + i * 2, 2);
                 const int16_t trim = int16_t(ft.cell - std::clamp(int(std::lround(font->advance[t][i])), 2, ft.cell + ft.cell / 4));
                 std::memcpy(rdram + ft.trims + i * 2, &trim, 2);
             }
@@ -623,8 +625,109 @@ namespace
     }
 }
 
+namespace
+{
+    // PS2X_HD_TEXT_WIDTHLOG=1: every ccKanjiStrWidth call (who asked, the text, the type, the width).
+    PS2Runtime::RecompiledFunction g_origStrWidth = nullptr;
+    void traceStrWidth(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t str = GPR_U32(ctx, 4), type = GPR_U32(ctx, 5), ra = GPR_U32(ctx, 31);
+        char text[96] = {};
+        for (int i = 0; i < 95 && str && str < 0x02000000u; i++)
+            if (!(text[i] = char(rdram[str + uint32_t(i)])))
+                break;
+        g_origStrWidth(rdram, ctx, runtime);
+        std::fprintf(stderr, "[strwidth] ra=%06x type=%u w=%d \"%s\"\n", ra, type, int(GPR_U32(ctx, 2)), text);
+    }
+}
+
+int dothackOverlayKind(); // dothack_overlays.cpp
+
+namespace
+{
+    // ccKanji::Disp from desktop.prg's name entry: its message window lines ("User registration is approved.", "To
+    // start the game, select ...") start at a fixed margin, and the game's wide letters filled the window, so they read
+    // as centred. The HD letters are narrower: those lines move right by half the width they lost.
+    bool centredWindowLine(uint32_t ra)
+    {
+        switch (ra)
+        {
+        case 0x417C1Cu: case 0x417C9Cu: case 0x417D14u: case 0x417D94u: // "Registration process for" ...
+        case 0x417E18u: case 0x417E90u: case 0x417F10u: case 0x417F94u: // "User registration is approved." ...
+            return true;
+        default:
+            return false;
+        }
+    }
+    void centreLine(uint8_t *rdram, R5900Context *ctx)
+    {
+#if PS2X_HAVE_PGS
+        const uint32_t self = GPR_U32(ctx, 4), str = GPR_U32(ctx, 5);
+        if (!g_font || dothackOverlayKind() != 3 || !centredWindowLine(GPR_U32(ctx, 31)) || self == 0u ||
+            self >= 0x02000000u - 0x100u || str == 0u || str >= 0x02000000u - 256u)
+            return;
+        int16_t type = 0;
+        std::memcpy(&type, rdram + self + 0xD4, 2);
+        if (type != 0 && type != 2)
+            return;
+        uint8_t text[257] = {};
+        std::memcpy(text, rdram + str, 256);
+        int lost = 0;
+        for (const PlacedGlyph &g : layout(text, type, rdram))
+            if (g.idx >= 0 && g.idx < kAsciiGlyphs && g_font->has[g.idx])
+            {
+                int16_t trim = 0;
+                std::memcpy(&trim, rdram + kTypes[type].trims + g.idx * 2, 2);
+                lost += trim - g_font->origTrim[type][g.idx];
+            }
+        if (lost <= 0)
+            return;
+        float x = 0.0f;
+        std::memcpy(&x, rdram + self + 0x40, 4);
+        x += 0.5f * float(lost); // the caller sets +0x40 again before every call
+        std::memcpy(rdram + self + 0x40, &x, 4);
+#endif
+    }
+
+    PS2Runtime::RecompiledFunction g_origKanjiDisp = nullptr;
+    void hookKanjiDisp(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        centreLine(rdram, ctx);
+        g_origKanjiDisp(rdram, ctx, runtime);
+    }
+    void traceKanjiDisp(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        centreLine(rdram, ctx);
+        const uint32_t str = GPR_U32(ctx, 5), ra = GPR_U32(ctx, 31);
+        char text[64] = {};
+        for (int i = 0; i < 63 && str && str < 0x02000000u; i++)
+            if (!(text[i] = char(rdram[str + uint32_t(i)])))
+                break;
+        static std::unordered_map<std::string, int> seen;
+        if (seen[std::to_string(ra) + text]++ == 0)
+            std::fprintf(stderr, "[kdisp] ra=%06x a2=%d x=%.1f y=%.1f \"%s\"\n", ra, int(GPR_U32(ctx, 6)),
+                         double(ctx->f[12]), double(ctx->f[13]), text);
+        g_origKanjiDisp(rdram, ctx, runtime);
+    }
+}
+
 void ps2xDothackTextInstall(PS2Runtime &runtime)
 {
+    if (std::getenv("PS2X_HD_TEXT_WIDTHLOG"))
+    {
+        g_origKanjiDisp = runtime.lookupFunction(0x0015E380u);
+        if (g_origKanjiDisp)
+            runtime.replaceFunction(0x0015E380u, &traceKanjiDisp);
+    }
+    else
+    {
+        g_origKanjiDisp = runtime.lookupFunction(0x0015E380u); // ccKanji::Disp
+        if (g_origKanjiDisp)
+            runtime.replaceFunction(0x0015E380u, &hookKanjiDisp);
+        g_origStrWidth = runtime.lookupFunction(0x0015F2A0u);
+        if (g_origStrWidth)
+            runtime.replaceFunction(0x0015F2A0u, &traceStrWidth);
+    }
     g_origExtract = runtime.lookupFunction(0x0015D490u); // ccKanji::Extract
     if (g_origExtract)
         runtime.replaceFunction(0x0015D490u, &hookExtract);

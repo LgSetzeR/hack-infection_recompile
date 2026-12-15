@@ -269,6 +269,13 @@ namespace
     void installLogic30Hooks(PS2Runtime &runtime); // 60 fps hybrid, see below
     bool logic30Enabled();
 
+    PS2Runtime::RecompiledFunction g_origNameEntryMain = nullptr;
+    void hookNameEntryMain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ps2x::hud::noteCentredScreen(runtime->eeScheduler().currentVSyncTick());
+        g_origNameEntryMain(rdram, ctx, runtime);
+    }
+
     void selectOverlay(PS2Runtime &runtime, int kind, const char *name)
     {
         if (kind == g_current)
@@ -286,7 +293,13 @@ namespace
             ps2xRegisterOverlay_demo(runtime);
             installDemoHooks(runtime);
             break;
-        case 3: ps2xRegisterOverlay_desktop(runtime); break;
+        case 3:
+            ps2xRegisterOverlay_desktop(runtime);
+            // NameEntry_Control::Main (desktop.prg): the user / character name screen is one 4:3 block (ps2x::hud).
+            g_origNameEntryMain = runtime.lookupFunction(0x00414310u);
+            if (g_origNameEntryMain)
+                runtime.replaceFunction(0x00414310u, &hookNameEntryMain);
+            break;
         case 4: ps2xRegisterOverlay_toppage(runtime); break;
         default:
             std::fprintf(stderr, "[dothack] unknown overlay kind %d (%s)\n", kind, name);
@@ -439,6 +452,8 @@ namespace
     // Extrapolated from k+1 they were drawn at k+1.5 and then stepped back to k+1: the characters' ghost.
     std::unordered_set<uint32_t> g_coordSetAfterStreamDraw;
     int g_sceneMidCount = 0; // for the motion log
+    int g_sceneShearCount = 0; // scene locals that are not a rotation times per-axis scale (lerped instead)
+    float g_sceneMaxTurn = 0.0f; // largest midway turn (degrees) since the last motion log
     // Event scenes pause ccThFieldDisp, so no task runs on their in-between frames: there the replay runs in ccThControl,
     // when it goes back to SleepThread after its round of wakeups (kCtrlSleepReturn).
     constexpr uint32_t kSleepThread = 0x001197C0u, kCtrlSleepReturn = 0x0015A5D8u;
@@ -1036,11 +1051,21 @@ namespace
                     continue;
                 if (std::memcmp(logicPose->second.m, finalPose->second.m, 64) != 0)
                     continue; // changed after the animation on the logic frame (a head turned to look at something)
-                // Snapshot what the call may write: the ctrl work, the coord, the ccAnm, the pool pointer.
+                // Snapshot what the call may write: the ctrl work, the coord, the ccAnm, the pool pointer
+                // (PS2X_DOTHACK_ANIMSAMPLE_CHECK=1 reports writes outside them: none seen in Mac Anu and the Orca scene).
                 const uint32_t regions[3][2] = {{ctrl, 0x200u}, {coord, 0x90u}, {anm, 0x110u}};
                 s_before.clear();
                 for (const auto &r : regions)
                     s_before.insert(s_before.end(), rdram + r[0], rdram + r[0] + r[1]);
+                // PS2X_DOTHACK_ANIMSAMPLE_CHECK=1: wider snapshots, to report writes the journal above would miss.
+                static const bool s_checkOn = std::getenv("PS2X_DOTHACK_ANIMSAMPLE_CHECK") != nullptr;
+                const bool s_check = s_checkOn && okAddr(ctrl - 0x800u, 0x2000u) && okAddr(coord - 0x200u, 0x800u) &&
+                                     okAddr(anm - 0x200u, 0x800u);
+                static std::vector<uint8_t> s_wide[3];
+                const uint32_t wide[3][2] = {{ctrl - 0x800u, 0x2000u}, {coord - 0x200u, 0x800u}, {anm - 0x200u, 0x800u}};
+                if (s_check)
+                    for (int w = 0; w < 3; ++w)
+                        s_wide[w].assign(rdram + wide[w][0], rdram + wide[w][0] + wide[w][1]);
                 SET_GPR_U32(ctx, 4, anm);
                 SET_GPR_U32(ctx, 5, ctrl);
                 SET_GPR_U32(ctx, 6, half);
@@ -1052,6 +1077,24 @@ namespace
                 runtime->eeScheduler().holdCheckpoints(false);
                 if (ctx->pc != kAnimSampleReturn)
                     aborted = true; // it went somewhere else: undo all of it below
+                if (s_check)
+                {
+                    static int s_missed = 0, s_calls = 0;
+                    ++s_calls;
+                    for (int w = 0; w < 3; ++w)
+                        for (uint32_t i = 0; i < wide[w][1]; ++i)
+                        {
+                            const uint32_t at = wide[w][0] + i;
+                            bool inside = false;
+                            for (const auto &rg : regions)
+                                inside = inside || (at >= rg[0] && at < rg[0] + rg[1]);
+                            if (!inside && rdram[at] != s_wide[w][i] && s_missed++ < 40)
+                                std::fprintf(stderr, "[animcheck] write outside the journal: %06x (ctrl %06x coord %06x anm %06x)\n",
+                                             at, ctrl, coord, anm);
+                        }
+                    if (s_calls % 3000 == 0)
+                        std::fprintf(stderr, "[animcheck] %d calls, %d bytes outside\n", s_calls, s_missed);
+                }
                 size_t k = 0;
                 for (const auto &r : regions)
                     for (uint32_t i = 0; i < r[1]; ++i, ++k)
@@ -1317,12 +1360,34 @@ namespace
                 rb[i][c] = b[i * 4 + c] / sb[i];
             }
         }
+        // Scaled along axes that are not the rows (a sheared or squashed bone): the rows are not a rotation and the
+        // quaternion of "the turn" would be garbage (a limb thrown to a wild pose for one frame). Plain halfway lerp.
+        const auto rotation = [](const float (*r)[3])
+        {
+            const float d01 = r[0][0] * r[1][0] + r[0][1] * r[1][1] + r[0][2] * r[1][2];
+            const float d02 = r[0][0] * r[2][0] + r[0][1] * r[2][1] + r[0][2] * r[2][2];
+            const float d12 = r[1][0] * r[2][0] + r[1][1] * r[2][1] + r[1][2] * r[2][2];
+            return std::fabs(d01) < 0.02f && std::fabs(d02) < 0.02f && std::fabs(d12) < 0.02f;
+        };
+        if (!rotation(ra) || !rotation(rb))
+        {
+            float most = 0.0f;
+            for (int i = 0; i < 12; ++i)
+                most = std::max(most, std::fabs(b[i] - a[i]) / std::max(1.0f, std::max(std::fabs(a[i]), std::fabs(b[i]))));
+            if (most > 0.5f)
+                return false; // too different to be one motion: b stays
+            for (int i = 0; i < 15; ++i)
+                out[i] = 0.5f * (a[i] + b[i]);
+            ++g_sceneShearCount;
+            return true;
+        }
         float d[3][3];
         for (int r = 0; r < 3; ++r)
             for (int c = 0; c < 3; ++c)
                 d[r][c] = ra[0][r] * rb[0][c] + ra[1][r] * rb[1][c] + ra[2][r] * rb[2][c];
         const float trace = d[0][0] + d[1][1] + d[2][2];
         const float cosAngle = 0.5f * (trace - 1.0f);
+        g_sceneMaxTurn = std::max(g_sceneMaxTurn, std::acos(std::clamp(cosAngle, -1.0f, 1.0f)) * 57.29578f);
         const float det = d[0][0] * (d[1][1] * d[2][2] - d[1][2] * d[2][1]) - d[0][1] * (d[1][0] * d[2][2] - d[1][2] * d[2][0]) +
                           d[0][2] * (d[1][0] * d[2][1] - d[1][1] * d[2][0]);
         if (!(det > 0.9f && det < 1.1f) || cosAngle < 0.0f)
@@ -1488,10 +1553,11 @@ namespace
             {
                 std::fprintf(stderr,
                              "[motion] 30 in-between frames: camera ahead %d, view ahead %d, coords ahead %d of %d (turned %d; skipped: new %d, "
-                             "still %d, jump %d; position kept: no history %d, unsteady %d), tags %d ahead of %d, bones sampled %d, scene midway %d\n",
+                             "still %d, jump %d; position kept: no history %d, unsteady %d), tags %d ahead of %d, bones sampled %d, scene midway %d (lerped %d, max turn %.0f deg)\n",
                              cam, view, coords, moving, g_motionSkip[1], g_motionSkip[0], g_motionSkip[2], g_motionSkip[3],
-                             g_motionSkip[4], g_motionSkip[5], g_motionSkip[7], g_motionSkip[6], g_animSampledCount, g_sceneMidCount);
-                g_sceneMidCount = 0;
+                             g_motionSkip[4], g_motionSkip[5], g_motionSkip[7], g_motionSkip[6], g_animSampledCount, g_sceneMidCount, g_sceneShearCount, double(g_sceneMaxTurn));
+                g_sceneMidCount = g_sceneShearCount = 0;
+                g_sceneMaxTurn = 0.0f;
                 g_animSampledCount = 0;
                 n = cam = view = coords = moving = 0;
                 std::memset(g_motionSkip, 0, sizeof(g_motionSkip));
@@ -1894,6 +1960,10 @@ namespace
                 maskRule.pathMask = 1u << 2;
                 maskRule.scenePathMask = 0x3u;
                 maskRule.minZ = 0u;
+                // Some models come through PATH2 too (Orca and the face in the sky in the opening): their depth
+                // varies, the HUD's does not (Z 0, or one Z for a speech balloon). Marked as HUD they kept the post
+                // effects off in boxes around them, with stepped edges along their outline.
+                maskRule.flatHud = true;
                 ps2x::hud::setMaskRule(maskRule);
             }
             if (ps2xWidescreenFactor() < 0.999f && !g_origSetViewScreenClip)
@@ -1916,6 +1986,7 @@ namespace
                 rule.pathMask = 1u << 2;
                 rule.scenePathMask = 0x3u;
                 rule.minZ = 0u;
+                rule.flatHud = true; // a model drawn on PATH2 is not HUD: it stays wide with the scene
                 ps2x::hud::enable(ps2xWidescreenFactor(), rule);
                 g_origMpegGetPicture = runtime.lookupFunction(0x00117AC0u);
                 if (g_origMpegGetPicture)
@@ -1984,3 +2055,6 @@ namespace
 }
 
 PS2_REGISTER_GAME_OVERRIDE(".hack//INFECTION overlays", "SLUS_202.67", 0x00100008u, 0u, applyDothackInfection);
+
+// LOCAL PATCH: which overlay is loaded (1 gcmn, 2 demo, 3 desktop, 4 toppage; 0 none), for dothack_text.cpp.
+int dothackOverlayKind() { return g_current; }

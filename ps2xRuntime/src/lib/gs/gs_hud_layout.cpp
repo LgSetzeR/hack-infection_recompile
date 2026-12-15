@@ -104,7 +104,7 @@ namespace ps2x::hud
                 run.y1 = std::max(run.y1, screenY);
                 run.z0 = std::min(run.z0, z);
                 run.z1 = std::max(run.z1, z);
-                if (z < g_rule.minZ)
+                if (z < g_rule.minZ || (g_rule.flatHud && run.z0 != run.z1))
                     run.hud = false;
                 vertices.push_back({offset, x, state.ofx[ctx], screenX, screenY});
                 ++run.count;
@@ -317,6 +317,12 @@ namespace ps2x::hud
         std::atomic<uint64_t> g_movieTick{0}; // vsync + 1 of the last movie frame decoded (0 = none)
         std::atomic<uint64_t> g_swapTick{0};  // vsync of the last display swap
         constexpr uint64_t kMovieTicks = 20;
+        std::atomic<uint64_t> g_centredTick{0}; // vsync + 1 of the last noteCentredScreen (0 = none)
+        bool centredRecent(uint64_t tick)
+        {
+            const uint64_t mark = g_centredTick.load(std::memory_order_relaxed);
+            return mark != 0 && tick + 1 - std::min(mark, tick + 1) <= 4;
+        }
         bool movieRecent(uint64_t tick)
         {
             const uint64_t mark = g_movieTick.load(std::memory_order_relaxed);
@@ -513,6 +519,11 @@ namespace ps2x::hud
         return g_layout != Layout::Off;
     }
 
+    void noteCentredScreen(uint64_t tick)
+    {
+        g_centredTick.store(tick + 1, std::memory_order_relaxed);
+    }
+
     void noteMovieFrame(uint64_t tick)
     {
         g_movieTick.store(tick + 1, std::memory_order_relaxed);
@@ -681,9 +692,10 @@ namespace ps2x::hud
             }
         }
         bool centreAll = !screen2d && g_layout == Layout::Centre;
-        const bool desktop = screen2d && g_desktopFlag.load(std::memory_order_relaxed);
+        const bool centred = screen2d && centredRecent(state.tick);
+        const bool desktop = screen2d && !centred && g_desktopFlag.load(std::memory_order_relaxed);
         if (screen2d)
-            centreAll = g_seenPanel && state.tick - g_lastPanelTick <= kPanelHoldTicks;
+            centreAll = centred || (g_seenPanel && state.tick - g_lastPanelTick <= kPanelHoldTicks);
         else if (!centreAll)
         {
             for (const Run &run : runs)

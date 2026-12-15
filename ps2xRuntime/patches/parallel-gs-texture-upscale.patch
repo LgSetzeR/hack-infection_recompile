@@ -1,5 +1,5 @@
 diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
-index ea00016..1778395 100644
+index ea00016..da1d636 100644
 --- a/gs/gs_interface.cpp
 +++ b/gs/gs_interface.cpp
 @@ -5,10 +5,14 @@
@@ -32,7 +32,23 @@ index ea00016..1778395 100644
  	PageRectCLUT page = {};
  	uint32_t palette_width, palette_height;
  
-@@ -1706,7 +1718,17 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1702,11 +1714,35 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 		}
+ 
+ 		auto image = tracker.find_cached_texture(hasher.get());
++		// LOCAL PATCH (ps2recomp): made with the game's texture while its HD file was decoding: once the file is
++		// ready, drop it so it is made again with the HD image.
++		if (image && !hd_pending_textures.empty())
++		{
++			auto pending = hd_pending_textures.find(hasher.get());
++			if (pending != hd_pending_textures.end() && !hd_file_pending(pending->second))
++			{
++				hd_pending_textures.erase(pending);
++				if (tracker.drop_cached_texture(hasher.get()))
++					image.reset();
++			}
++		}
+ 		if (!image)
  		{
  			TRACE("CACHE IMAGE", desc);
  			desc.hash = hasher.get();
@@ -48,10 +64,12 @@ index ea00016..1778395 100644
 +					        1u << uint32_t(desc.tex0.desc.TW), 1u << uint32_t(desc.tex0.desc.TH));
 +			}
 +			image = renderer.create_cached_texture(desc, long_term_cache_texture);
++			if (desc.hd_key && long_term_cache_texture && desc.samples == 1 && hd_file_pending(desc.hd_key))
++				hd_pending_textures[hasher.get()] = desc.hd_key; // LOCAL PATCH (ps2recomp)
  
  			// Long-term references can persist across render passes, and intended for normal resource textures.
  			// They will generally be invalidated when it's overwritten by a copy or FB write.
-@@ -1761,14 +1783,20 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1761,14 +1797,20 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  
  		TextureInfo info = {};
  		info.view = &image->get_view();
@@ -75,7 +93,7 @@ index ea00016..1778395 100644
  		}
  		else if (uint32_t(desc.clamp.desc.WMS) == CLAMPBits::REGION_CLAMP)
  		{
-@@ -1779,7 +1807,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1779,7 +1821,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  		if (uint32_t(desc.clamp.desc.WMT) == CLAMPBits::CLAMP)
  		{
  			info.info.region.y = 0.0f;
@@ -84,7 +102,7 @@ index ea00016..1778395 100644
  		}
  		else if (uint32_t(desc.clamp.desc.WMT) == CLAMPBits::REGION_CLAMP)
  		{
-@@ -1792,6 +1820,9 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1792,6 +1834,9 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  
  		info.info.arrayed = int(desc.samples > 1);
  		info.info.flags = long_term_cache_texture ? TEX_INFO_LONG_TERM_REFERENCE : 0;
@@ -94,7 +112,7 @@ index ea00016..1778395 100644
  		if (info.info.arrayed)
  			render_pass.tex_infos_has_super_samples = true;
  
-@@ -2680,6 +2711,31 @@ void GSInterface::drawing_kick_append()
+@@ -2680,6 +2725,31 @@ void GSInterface::drawing_kick_append()
  
  	drawing_kick_update_state(feedback_mode, uv_bb, bb);
  
@@ -126,7 +144,7 @@ index ea00016..1778395 100644
  	auto &fb_instance = render_pass.instances[render_pass.current_instance];
  
  	const auto &prim_state = state_tracker.prim_template;
-@@ -2697,8 +2753,16 @@ void GSInterface::drawing_kick_append()
+@@ -2697,8 +2767,16 @@ void GSInterface::drawing_kick_append()
  	{
  		prim_attr.state |= 1u << STATE_BIT_PARALLELOGRAM;
  		prim_attr.state |= 1u << STATE_BIT_SPRITE;
@@ -145,7 +163,7 @@ index ea00016..1778395 100644
  		prim_attr.state &= ~(1u << STATE_BIT_MULTISAMPLE);
  	}
  	else if (is_line)
-@@ -2815,12 +2879,16 @@ void GSInterface::drawing_kick_append()
+@@ -2815,12 +2893,16 @@ void GSInterface::drawing_kick_append()
  		auto fb_rect = compute_fb_rect();
  		fb_rect.write_mask &= fb_instance.color_write_mask;
  		tracker.mark_fb_write(fb_rect);
@@ -162,7 +180,7 @@ index ea00016..1778395 100644
  			else
  				tracker.mark_fb_read(z_rect);
  		}
-@@ -2986,6 +3054,79 @@ void GSInterface::check_pending_transfer()
+@@ -2986,6 +3068,79 @@ void GSInterface::check_pending_transfer()
  	}
  }
  
@@ -242,7 +260,7 @@ index ea00016..1778395 100644
  void GSInterface::flush_pending_transfer(bool keep_alive)
  {
  	if (transfer_state.host_to_local_active &&
-@@ -3014,6 +3155,8 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
+@@ -3014,6 +3169,8 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
  		transfer_state.copy.host_data_size = transfer_state.host_to_local_payload.size() * sizeof(uint64_t);
  		transfer_state.copy.host_data_size_offset = transfer_state.last_flushed_qwords * sizeof(uint64_t);
  		transfer_state.copy.host_data_size_required = transfer_state.required_qwords * sizeof(uint64_t);
@@ -251,7 +269,7 @@ index ea00016..1778395 100644
  
  		// This is an arbitrarily chosen value to deal with known problematic games.
  		constexpr uint32_t CopyCacheHazardLimit = 400;
-@@ -3205,6 +3348,7 @@ void GSInterface::init_transfer()
+@@ -3205,6 +3362,7 @@ void GSInterface::init_transfer()
  		                                  transfer_state.copy.bitbltbuf.desc.SPSM);
  
  		transfer_state.copy.needs_shadow_vram = tracker.mark_transfer_copy(dst_rect, src_rect);
@@ -259,7 +277,7 @@ index ea00016..1778395 100644
  		tracker.invalidate_texture_cache(render_pass.clut_instance);
  		renderer.copy_vram(transfer_state.copy, dst_rect);
  		invalidate_promoted_backbuffer(transfer_state.copy.bitbltbuf.desc.DBP / PGS_BLOCKS_PER_PAGE);
-@@ -4264,6 +4408,37 @@ const void *GSInterface::map_vram_read(size_t offset, size_t size)
+@@ -4264,6 +4422,37 @@ const void *GSInterface::map_vram_read(size_t offset, size_t size)
  	return static_cast<const uint8_t *>(renderer.begin_host_vram_access()) + offset;
  }
  
@@ -297,7 +315,7 @@ index ea00016..1778395 100644
  void GSInterface::flush()
  {
  	flush_pending_transfer(true);
-@@ -4445,6 +4620,8 @@ void GSInterface::set_debug_mode(const DebugMode &mode)
+@@ -4445,6 +4634,8 @@ void GSInterface::set_debug_mode(const DebugMode &mode)
  void GSInterface::set_hacks(const Hacks &hacks_)
  {
  	hacks = hacks_;
@@ -307,18 +325,19 @@ index ea00016..1778395 100644
  	if (!hacks.backbuffer_promotion)
  	{
 diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
-index 9f05da8..abd6383 100644
+index 9f05da8..43154b1 100644
 --- a/gs/gs_interface.hpp
 +++ b/gs/gs_interface.hpp
-@@ -13,6 +13,7 @@
+@@ -13,6 +13,8 @@
  #include "dynamic_array.hpp"
  #include <stddef.h>
  #include <vector>
 +#include <map>
++#include <unordered_map> // LOCAL PATCH (ps2recomp)
  #include <type_traits>
  
  namespace ParallelGS
-@@ -204,6 +205,9 @@ struct GSOptions
+@@ -204,6 +206,9 @@ struct GSOptions
  	bool dynamic_super_sampling = false; // If super sampling rate can be toggled in-flight.
  	bool ordered_super_sampling = true; // Prefers ordered grid. Aids debugging.
  	bool super_sampled_textures = false;
@@ -328,7 +347,7 @@ index 9f05da8..abd6383 100644
  };
  
  // Pragmatic hacks which may or may not be useful.
-@@ -234,6 +238,16 @@ struct Hacks
+@@ -234,6 +239,16 @@ struct Hacks
  	// Can squeeze out more performance on lower powered devices in some cases
  	// where games abuse the GS's fill rate for e.g. ridiculously expensive fogging effects.
  	bool allow_blend_demote = false;
@@ -345,7 +364,7 @@ index 9f05da8..abd6383 100644
  };
  
  class SignalInterface
-@@ -281,6 +295,10 @@ public:
+@@ -281,6 +296,10 @@ public:
  	void *map_vram_write(size_t offset, size_t size);
  	void end_vram_write(size_t offset, size_t size);
  	const void *map_vram_read(size_t offset, size_t size);
@@ -356,7 +375,7 @@ index 9f05da8..abd6383 100644
  
  	void flush();
  
-@@ -303,6 +321,9 @@ public:
+@@ -303,6 +322,9 @@ public:
  
  	void read_transfer_fifo(void *data, uint32_t num_128b_words);
  
@@ -366,13 +385,15 @@ index 9f05da8..abd6383 100644
  private:
  	friend class PageTracker;
  	void flush(PageTrackerFlushFlags flags, FlushReason reason);
-@@ -340,6 +361,17 @@ private:
+@@ -340,6 +362,19 @@ private:
  		uint32_t fifo_readback_128b_size = 0;
  	} transfer_state;
  
 +	// LOCAL PATCH (ps2recomp): HD texture replacement. Content hash of the last complete upload that started at each
 +	// block (DBP), kept in GS order: a texture is recognised by the bytes the game uploaded, wherever it lands in VRAM.
 +	std::map<uint32_t, uint64_t> hd_upload_hashes;
++	// LOCAL PATCH (ps2recomp): cached textures made while their HD file was still decoding (texture hash -> HD key).
++	std::unordered_map<Util::Hash, uint64_t> hd_pending_textures;
 +	std::map<uint32_t, uint32_t> hd_upload_shapes; // same keys: RRW | RRH << 12 | DPSM << 24 of that upload
 +	uint64_t hd_current_clut = 0;
 +	uint32_t hd_current_cbp = 0;
@@ -385,10 +406,10 @@ index 9f05da8..abd6383 100644
  	void check_pending_transfer();
  	void init_transfer();
 diff --git a/gs/gs_renderer.cpp b/gs/gs_renderer.cpp
-index dbe032d..e0bb89a 100644
+index dbe032d..1266aa7 100644
 --- a/gs/gs_renderer.cpp
 +++ b/gs/gs_renderer.cpp
-@@ -10,6 +10,12 @@
+@@ -10,6 +10,14 @@
  #include "bitops.hpp"
  #include "shaders/slangmosh.hpp"
  #include "shaders/swizzle_utils.h"
@@ -396,12 +417,14 @@ index dbe032d..e0bb89a 100644
 +#include "hd_dynamic.hpp" // LOCAL PATCH (ps2recomp)
 +#include <deque>
 +#include <mutex>
++#include <condition_variable> // LOCAL PATCH (ps2recomp): HD decode workers
++#include <thread>
 +#include <cstdio>
 +#include <cstdlib>
  #include "thread_id.hpp"
  #include "gs_util.hpp"
  #include "thread_name.hpp"
-@@ -17,6 +23,23 @@
+@@ -17,6 +25,23 @@
  #include <algorithm>
  #include <cmath>
  #include <climits>
@@ -425,7 +448,7 @@ index dbe032d..e0bb89a 100644
  
  #if defined(__clang__)
  #pragma clang diagnostic ignored "-Wformat-security"
-@@ -465,6 +488,9 @@ void GSRenderer::kick_compilation_tasks()
+@@ -465,6 +490,9 @@ void GSRenderer::kick_compilation_tasks()
  
  	// Pre-prime all potential shader variants early.
  	std::vector<Vulkan::DeferredPipelineCompile> tasks;
@@ -435,7 +458,7 @@ index dbe032d..e0bb89a 100644
  	compilation_tasks_active = true;
  
  	{
-@@ -501,6 +527,10 @@ void GSRenderer::kick_compilation_tasks()
+@@ -501,6 +529,10 @@ void GSRenderer::kick_compilation_tasks()
  			{ PSMCT24, PSMZ16S },
  			{ PSMCT32, PSMZ16S },
  			{ PSMCT16S, PSMZ16S },
@@ -446,7 +469,7 @@ index dbe032d..e0bb89a 100644
  			{ PSMCT24, UINT32_MAX },
  			{ PSMCT32, UINT32_MAX },
  			{ PSMCT16S, UINT32_MAX },
-@@ -548,11 +578,22 @@ void GSRenderer::kick_compilation_tasks()
+@@ -548,11 +580,22 @@ void GSRenderer::kick_compilation_tasks()
  				{
  					for (auto &rates : sampling_rates)
  					{
@@ -470,7 +493,7 @@ index dbe032d..e0bb89a 100644
  									continue;
  							}
  							else if (feedback.feedback_psm != 0 || feedback.feedback_cpsm != 0)
-@@ -566,8 +607,9 @@ void GSRenderer::kick_compilation_tasks()
+@@ -566,8 +609,9 @@ void GSRenderer::kick_compilation_tasks()
  							cmd->set_specialization_constant(6, feedback.feedback_psm);
  							cmd->set_specialization_constant(7, feedback.feedback_cpsm);
  
@@ -481,7 +504,7 @@ index dbe032d..e0bb89a 100644
  							cmd->set_specialization_constant(5, active_flags);
  							cmd->extract_pipeline_state(deferred);
  							tasks.push_back(deferred);
-@@ -583,7 +625,13 @@ void GSRenderer::kick_compilation_tasks()
+@@ -583,7 +627,13 @@ void GSRenderer::kick_compilation_tasks()
  							if (rates.sample_x == 0 && rates.sample_y == 0 && can_potentially_super_sample())
  							{
  								cmd->set_specialization_constant(
@@ -496,7 +519,7 @@ index dbe032d..e0bb89a 100644
  								cmd->extract_pipeline_state(deferred);
  								tasks.push_back(deferred);
  							}
-@@ -599,6 +647,9 @@ void GSRenderer::kick_compilation_tasks()
+@@ -599,6 +649,9 @@ void GSRenderer::kick_compilation_tasks()
  
  		device->submit_discard(cmd);
  	}
@@ -506,7 +529,7 @@ index dbe032d..e0bb89a 100644
  
  	{
  		Vulkan::DeferredPipelineCompile deferred = {};
-@@ -724,16 +775,21 @@ void GSRenderer::kick_compilation_tasks()
+@@ -724,16 +777,21 @@ void GSRenderer::kick_compilation_tasks()
  		device->submit_discard(cmd);
  	}
  
@@ -535,7 +558,7 @@ index dbe032d..e0bb89a 100644
  
  		auto async_task = std::async(std::launch::async, [this, moved_tasks = std::move(deferred)]()
  		{
-@@ -844,6 +900,21 @@ bool GSRenderer::init(Vulkan::Device *device_, const GSOptions &options)
+@@ -844,6 +902,21 @@ bool GSRenderer::init(Vulkan::Device *device_, const GSOptions &options)
  	descriptor_timeline = device->request_semaphore(VK_SEMAPHORE_TYPE_TIMELINE);
  	init_luts();
  
@@ -557,7 +580,7 @@ index dbe032d..e0bb89a 100644
  	kick_compilation_tasks();
  
  	// Reserve 1/3 of our budget to slab-allocate image handles.
-@@ -1307,6 +1378,11 @@ void GSRenderer::recycle_image_handle(Vulkan::ImageHandle image)
+@@ -1307,6 +1380,11 @@ void GSRenderer::recycle_image_handle(Vulkan::ImageHandle image)
  {
  	// Have to defer this until render pass is flushed, since an invalidate doesn't mean the texture is
  	// immune from reuse.
@@ -569,7 +592,7 @@ index dbe032d..e0bb89a 100644
  	if (Util::is_pow2(image->get_width()) && Util::is_pow2(image->get_height()) &&
  	    image->get_width() <= 1024 && image->get_height() <= 1024)
  	{
-@@ -1353,7 +1429,192 @@ Vulkan::ImageHandle GSRenderer::copy_cached_texture(const Vulkan::Image &img, co
+@@ -1353,7 +1431,294 @@ Vulkan::ImageHandle GSRenderer::copy_cached_texture(const Vulkan::Image &img, co
  	return copy_img;
  }
  
@@ -590,6 +613,94 @@ index dbe032d..e0bb89a 100644
 +	bool scanned = false;
 +	std::unordered_map<uint64_t, std::string> files;
 +	std::unordered_map<uint64_t, std::unique_ptr<HdImage>> loaded;
++	// LOCAL PATCH (ps2recomp): files are decoded by worker threads. Decoding a 2048x2048 PNG takes tens of
++	// milliseconds, and doing it in the renderer thread the first time a texture was drawn froze the picture at every
++	// new area and scene. Until a file is ready the game's own texture is drawn; GSInterface then drops that cached
++	// texture so the next draw makes it again with the HD image.
++	std::mutex decode_lock;
++	std::condition_variable decode_wake;
++	std::deque<std::pair<uint64_t, std::string>> decode_queue;
++	std::unordered_map<uint64_t, std::unique_ptr<HdImage>> decoded; // ready, not yet moved into `loaded`
++	std::unordered_set<uint64_t> requested;                        // queued or decoding (renderer thread)
++	std::vector<std::thread> workers;
++	bool stopping = false;
++
++	~HdLibrary()
++	{
++		{
++			std::lock_guard<std::mutex> hold(decode_lock);
++			stopping = true;
++			decode_queue.clear();
++		}
++		decode_wake.notify_all();
++		for (auto &w : workers)
++			if (w.joinable())
++				w.join();
++	}
++
++	static std::unique_ptr<HdImage> decode(const std::string &path)
++	{
++		auto img = std::make_unique<HdImage>();
++		int w = 0, h = 0, comp = 0;
++		stbi_uc *pixels = stbi_load(path.c_str(), &w, &h, &comp, 4);
++		if (pixels)
++		{
++			img->width = uint32_t(w);
++			img->height = uint32_t(h);
++			img->rgba.assign(pixels, pixels + size_t(w) * size_t(h) * 4);
++			stbi_image_free(pixels);
++			for (size_t i = 3; i < img->rgba.size(); i += 4)
++				img->rgba[i] = uint8_t((uint32_t(img->rgba[i]) * 128u + 127u) / 255u);
++			fprintf(stderr, "[hd] loaded %s (%dx%d)\n", path.c_str(), w, h);
++		}
++		else
++			fprintf(stderr, "[hd] cannot read %s\n", path.c_str());
++		return img;
++	}
++
++	void worker()
++	{
++		for (;;)
++		{
++			std::pair<uint64_t, std::string> job;
++			{
++				std::unique_lock<std::mutex> hold(decode_lock);
++				decode_wake.wait(hold, [&] { return stopping || !decode_queue.empty(); });
++				if (stopping)
++					return;
++				job = std::move(decode_queue.front());
++				decode_queue.pop_front();
++			}
++			auto img = decode(job.second);
++			std::lock_guard<std::mutex> hold(decode_lock);
++			decoded[job.first] = std::move(img);
++		}
++	}
++
++	// Moves finished files into `loaded` (renderer thread).
++	void collect()
++	{
++		std::unordered_map<uint64_t, std::unique_ptr<HdImage>> ready;
++		{
++			std::lock_guard<std::mutex> hold(decode_lock);
++			if (decoded.empty())
++				return;
++			ready.swap(decoded);
++		}
++		for (auto &entry : ready)
++		{
++			requested.erase(entry.first);
++			bytes += entry.second->rgba.size();
++			loaded[entry.first] = std::move(entry.second);
++		}
++	}
++
++	// A file exists for the key and is still being decoded.
++	bool pending(uint64_t key)
++	{
++		collect();
++		return requested.count(key) != 0;
++	}
 +	// Decoded files are kept up to PS2X_HD_CPU_MB (default 1024), least recently used out: a full pack is many GiB.
 +	std::list<uint64_t> lru;
 +	std::unordered_map<uint64_t, std::list<uint64_t>::iterator> lru_pos;
@@ -663,27 +774,36 @@ index dbe032d..e0bb89a 100644
 +		auto it = files.find(key);
 +		if (it == files.end())
 +			return nullptr;
-+		auto &slot = loaded[key];
-+		if (!slot)
++		collect();
++		auto found = loaded.find(key);
++		if (found == loaded.end())
 +		{
-+			slot = std::make_unique<HdImage>();
-+			int w = 0, h = 0, comp = 0;
-+			stbi_uc *pixels = stbi_load(it->second.c_str(), &w, &h, &comp, 4);
-+			if (pixels)
++			// PS2X_HD_SYNC=1 decodes here, as before (frame dumps that must show the HD image on first use).
++			static const bool sync = [] { const char *v = getenv("PS2X_HD_SYNC"); return v && *v == '1'; }();
++			if (sync)
 +			{
-+				slot->width = uint32_t(w);
-+				slot->height = uint32_t(h);
-+				slot->rgba.assign(pixels, pixels + size_t(w) * size_t(h) * 4);
-+				stbi_image_free(pixels);
-+				for (size_t i = 3; i < slot->rgba.size(); i += 4)
-+					slot->rgba[i] = uint8_t((uint32_t(slot->rgba[i]) * 128u + 127u) / 255u);
-+				bytes += slot->rgba.size();
-+				fprintf(stderr, "[hd] loaded %s (%dx%d)\n", it->second.c_str(), w, h);
++				auto img = decode(it->second);
++				bytes += img->rgba.size();
++				found = loaded.emplace(key, std::move(img)).first;
 +			}
 +			else
-+				fprintf(stderr, "[hd] cannot read %s\n", it->second.c_str());
++			{
++				if (requested.insert(key).second)
++				{
++					std::lock_guard<std::mutex> hold(decode_lock);
++					if (workers.empty())
++					{
++						const unsigned n = std::max(1u, std::min(3u, std::thread::hardware_concurrency() / 4));
++						for (unsigned i = 0; i < n; i++)
++							workers.emplace_back([this] { worker(); });
++					}
++					decode_queue.emplace_back(key, it->second);
++					decode_wake.notify_one();
++				}
++				return nullptr;
++			}
 +		}
-+		if (!slot->width)
++		if (!found->second->width)
 +			return nullptr;
 +		touch(key);
 +		return loaded[key].get();
@@ -725,6 +845,11 @@ index dbe032d..e0bb89a 100644
 +	}
 +}
 +
++bool hd_file_pending(uint64_t key)
++{
++	return key && hd_library().pending(key);
++}
++
 +bool hd_has_dynamic(uint64_t upload_hash)
 +{
 +	auto &r = hd_dynamic_registry();
@@ -763,7 +888,7 @@ index dbe032d..e0bb89a 100644
  {
  	if (!device)
  		return {};
-@@ -1423,7 +1684,214 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
+@@ -1423,7 +1788,214 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
  	barrier.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
  
  	post_image_barriers.push_back(barrier);
@@ -979,7 +1104,7 @@ index dbe032d..e0bb89a 100644
  
  	if (enable_timestamps)
  	{
-@@ -1431,7 +1899,7 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
+@@ -1431,7 +2003,7 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
  		device->register_time_interval("CPU", std::move(start_ts), std::move(end_ts), "create-cached-texture");
  	}
  
@@ -988,7 +1113,7 @@ index dbe032d..e0bb89a 100644
  }
  
  void GSRenderer::allocate_upload_indirection(TextureAnalysis &analysis, TextureUpload &upload)
-@@ -2647,6 +3115,7 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
+@@ -2647,6 +3219,7 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
  	if (bound_texture_has_array)
  		variant_flags |= VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT;
  
@@ -996,7 +1121,7 @@ index dbe032d..e0bb89a 100644
  	cmd.set_specialization_constant(5, variant_flags);
  
  	assert(inst.sampling_rate_x_log2 <= 2);
-@@ -3914,6 +4383,74 @@ void GSRenderer::flush_cache_upload()
+@@ -3914,6 +4487,74 @@ void GSRenderer::flush_cache_upload()
  	for (auto &upload : texture_uploads)
  		upload_texture(upload);
  
@@ -1158,10 +1283,10 @@ index d9acc50..77011da 100644
  	Vulkan::ImageHandle fastmad_deinterlace(Vulkan::CommandBuffer &cmd, const VSyncInfo &vsync);
 diff --git a/gs/hd_dynamic.hpp b/gs/hd_dynamic.hpp
 new file mode 100644
-index 0000000..f853601
+index 0000000..784b5b6
 --- /dev/null
 +++ b/gs/hd_dynamic.hpp
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,40 @@
 +// LOCAL PATCH (ps2recomp): HD images made at run time for a texture upload (text the game rasterizes, ...).
 +// The game side registers a generator under the hash of the host->local transfer that fills the texture; the renderer
 +// calls it when it builds that texture and samples the result instead of the PS2 texels, like a PS2X_HD_TEXTURES file.
@@ -1197,9 +1322,53 @@ index 0000000..f853601
 +// Thread safe. Registering a hash again keeps the first generator. The registry forgets the oldest entries past a cap.
 +void hd_register_dynamic(uint64_t upload_hash, HdDynamicGenerator generator);
 +bool hd_has_dynamic(uint64_t upload_hash);
++// LOCAL PATCH (ps2recomp): a PS2X_HD_TEXTURES file for this texture key is still being decoded (renderer thread).
++bool hd_file_pending(uint64_t key);
 +// Runs the generator (on the caller's thread); null when none is registered or it fails.
 +std::shared_ptr<const HdDynamicImage> hd_make_dynamic(uint64_t upload_hash);
 +}
+diff --git a/gs/page_tracker.cpp b/gs/page_tracker.cpp
+index 4119859..a75d847 100644
+--- a/gs/page_tracker.cpp
++++ b/gs/page_tracker.cpp
+@@ -831,6 +831,23 @@ Vulkan::ImageHandle PageTracker::find_cached_texture(Util::Hash hash) const
+ 	return cached_texture->image;
+ }
+ 
++bool PageTracker::drop_cached_texture(Util::Hash hash)
++{
++	auto *tex = cached_textures.find(hash);
++	if (!tex || tex->status != CachedTexture::Status::Live)
++		return false;
++	// As invalidate_cached_textures does: out of the lookup, dead for the pages that still list it.
++	cached_textures.erase(tex);
++	cb.invalidate_texture_hash(hash, false);
++	if (tex->image)
++	{
++		cb.recycle_image_handle(std::move(tex->image));
++		tex->image = {};
++	}
++	tex->status = CachedTexture::Status::Dead;
++	return true;
++}
++
+ void PageTracker::garbage_collect_texture_masked_handles(std::vector<CachedTextureMasked> &textures)
+ {
+ 	auto itr = Util::unstable_remove_if(textures.begin(), textures.end(), [](const CachedTextureMasked &masked) {
+diff --git a/gs/page_tracker.hpp b/gs/page_tracker.hpp
+index c06fd1d..1a2c9d0 100644
+--- a/gs/page_tracker.hpp
++++ b/gs/page_tracker.hpp
+@@ -183,6 +183,9 @@ public:
+ 	void register_short_term_cached_texture(const PageRect *level_rects, uint32_t num_levels, Util::Hash hash);
+ 
+ 	Vulkan::ImageHandle find_cached_texture(Util::Hash hash) const;
++	// LOCAL PATCH (ps2recomp): forgets one long-term cached texture (made before its HD image was ready), so the next
++	// lookup misses and makes it again. Returns false when it is not cached.
++	bool drop_cached_texture(Util::Hash hash);
+ 
+ 	// If there are hazards, this returns UINT64_MAX. Must explicitly call mark_submission_timeline first.
+ 	uint64_t get_host_read_timeline(const PageRect &rect) const;
 diff --git a/gs/shaders/data_structures.h b/gs/shaders/data_structures.h
 index 62882ab..a53b36d 100644
 --- a/gs/shaders/data_structures.h
