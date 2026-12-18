@@ -56,6 +56,11 @@ namespace ps2x::hud
     // LOCAL PATCH: while set, the game shows a 2D screen (that may also draw some 3D): laid out as PS2X_WIDESCREEN_2D
     // says (default: shown wide, background stretched, UI kept in proportion; "pillarbox": 4:3 between bars; "stretch").
     void forceNarrow(bool narrow);
+    // LOCAL PATCH: the game shows a screen that is all interface (.hack's desktop, The World login), and
+    // flatPicture(): the picture shown has no 3D scene (such a screen, or a 2D screen with nothing 3D drawn lately):
+    // the window's post effects treat all of it as HUD (no glow, rays, occlusion, depth of field or FXAA on it).
+    void flatScreen(bool flat);
+    bool flatPicture();
     // LOCAL PATCH: the 2D screen is .hack's desktop: its left column, page title and taskbar go to the left edge and
     // everything else (the windows and what they hold) stays one 4:3 block in the middle.
     void desktopLayout(bool desktop);

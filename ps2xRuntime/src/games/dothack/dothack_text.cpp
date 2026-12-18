@@ -57,12 +57,16 @@ namespace
         uint32_t sheet, sheetStride, trims;
         float cap, baseline; // in page pixels
     };
-    // Type 0: menus and labels. Type 2: dialogue. (Type 1 is a fixed-width variant of type 0.)
-    const FontType kTypes[3] = {
+    // Type 0: menus and labels. Type 2: dialogue. Types 1 and 3 are fixed-width variants of 0 and 2 (3: the name entry's
+    // letter grid and the names typed there): each letter centred in its cell.
+    constexpr int kFontTypes = 4;
+    const FontType kTypes[kFontTypes] = {
         {8, 16, 16, kSheet0, 64, kTrim0, 11.2f, 12.0f},
         {8, 16, 16, kSheet0, 64, kTrim0, 11.2f, 12.0f},
         {12, 20, 10, kSheet2, 96, kTrim2, 14.2f, 15.6f},
+        {12, 20, 10, kSheet2, 96, kTrim2, 14.2f, 15.6f},
     };
+    constexpr bool fixedWidth(int type) { return type == 1 || type == 3; }
 
 #if PS2X_HAVE_PGS
     struct GlyphBitmap
@@ -80,10 +84,10 @@ namespace
         int scale = 4;      // drawing scale (page pixels to drawn pixels)
         int outScale = 1;   // the image handed to the renderer: one texel per sample it takes
         float xscale = 0.8f;
-        float advance[3][kAsciiGlyphs] = {}; // in page pixels, per type
-        int16_t origTrim[3][kAsciiGlyphs] = {}; // the game's own trims (before they were rewritten)
+        float advance[kFontTypes][kAsciiGlyphs] = {}; // in page pixels, per type
+        int16_t origTrim[kFontTypes][kAsciiGlyphs] = {}; // the game's own trims (before they were rewritten)
         bool has[kAsciiGlyphs] = {};
-        std::vector<uint8_t> sheet[3];       // copies of the game's fonts (symbols are drawn from them)
+        std::vector<uint8_t> sheet[kFontTypes];       // copies of the game's fonts (symbols are drawn from them)
         std::mutex cacheLock;
         std::unordered_map<uint32_t, std::shared_ptr<GlyphBitmap>> cache;
         std::mutex rowLock;
@@ -231,13 +235,14 @@ namespace
             font->sheet[t].assign(rdram + ft.sheet, rdram + ft.sheet + bytes);
         }
         font->sheet[1] = font->sheet[0];
+        font->sheet[3] = font->sheet[2];
         for (int i = 0; i < kAsciiGlyphs; i++)
         {
             const int cp = dothackSubtitleCodepoint(i);
             font->has[i] = cp == ' ' || stbtt_FindGlyphIndex(&font->info, cp) != 0;
             int adv = 0, lsb = 0;
             stbtt_GetCodepointHMetrics(&font->info, cp, &adv, &lsb);
-            for (int t = 0; t < 3; t++)
+            for (int t = 0; t < kFontTypes; t++)
                 font->advance[t][i] = adv * (kTypes[t].cap / font->unitsCap) * font->xscale;
         }
         // The game lays its text out with these: cell width - advance.
@@ -322,7 +327,7 @@ namespace
                 break;
             out.push_back({int16_t(idx), int16_t(x), uint8_t(row)});
             int16_t trim = 0;
-            if (type != 1)
+            if (!fixedWidth(type))
                 std::memcpy(&trim, rdram + ft.trims + idx * 2, 2);
             x += ft.cell - trim;
             if (++col >= ft.perRow)
@@ -414,7 +419,7 @@ namespace
                 if (g.idx == 0)
                     continue; // space
                 const float exact = font.advance[type][g.idx];
-                const float slot = type == 1 ? float(ft.cell)
+                const float slot = fixedWidth(type) ? float(ft.cell)
                                              : float(std::clamp(int(std::lround(exact)), 2, ft.cell + ft.cell / 4));
                 const float penX = (g.x + (slot - exact) * 0.5f) * S - x0;
                 const int ix = int(std::floor(penX));
@@ -581,6 +586,66 @@ namespace
     }
 #endif
 
+    // A line that spaces words apart with runs of spaces ("Default        One Back        Enter") is laid out in
+    // columns: other things on screen (the name entry's feather, a column of values) sit where the game's own letters put
+    // each word. The narrower HD letters pulled the later words left. For such a line the space gets, while the game
+    // builds and draws it, the advance that puts the words after the runs back where they were (least squares, whole
+    // page pixels); every other line keeps the HD space.
+    struct SpaceOverride
+    {
+        uint32_t addr = 0;
+        int16_t saved = 0;
+        void restore(uint8_t *rdram)
+        {
+            if (addr)
+                std::memcpy(rdram + addr, &saved, 2);
+            addr = 0;
+        }
+    };
+    SpaceOverride widenColumnSpaces(uint8_t *rdram, const uint8_t *text, int type)
+    {
+        SpaceOverride o;
+#if PS2X_HAVE_PGS
+        if (!g_font || (type != 0 && type != 2) || !g_font->has[0])
+            return o;
+        const FontType &ft = kTypes[type];
+        const std::vector<PlacedGlyph> glyphs = layout(text, type, rdram);
+        double origX = 0.0, hdX = 0.0, num = 0.0, den = 0.0;
+        int spaces = 0, run = 0;
+        for (const PlacedGlyph &g : glyphs)
+        {
+            if (g.idx < 0 || g.idx >= kAsciiGlyphs)
+                continue;
+            if (g.idx == 0)
+            {
+                ++spaces;
+                ++run;
+                origX += ft.cell - g_font->origTrim[type][0];
+                continue;
+            }
+            if (run >= 3)
+            {
+                // This word should start at origX; with space advance a it starts at hdX + spaces * a.
+                num += spaces * (origX - hdX);
+                den += double(spaces) * spaces;
+            }
+            run = 0;
+            int16_t trim = 0;
+            std::memcpy(&trim, rdram + ft.trims + g.idx * 2, 2);
+            hdX += ft.cell - trim;
+            origX += ft.cell - (g_font->has[g.idx] ? g_font->origTrim[type][g.idx] : trim);
+        }
+        if (den <= 0.0)
+            return o;
+        const int advance = std::clamp(int(std::lround(num / den)), 1, ft.cell * 2);
+        o.addr = ft.trims;
+        std::memcpy(&o.saved, rdram + o.addr, 2);
+        const int16_t trim = int16_t(ft.cell - advance);
+        std::memcpy(rdram + o.addr, &trim, 2);
+#endif
+        return o;
+    }
+
     void hookExtract(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         // A thread switch inside a generated function returns from it early and later re-enters it in the middle;
@@ -610,8 +675,9 @@ namespace
             prepareFont(rdram);
         int16_t type = 0;
         std::memcpy(&type, rdram + self + 0xD4, 2);
+        SpaceOverride spaces = widenColumnSpaces(rdram, text, type);
         std::vector<PlacedGlyph> glyphs;
-        if (g_font && type >= 0 && type <= 2)
+        if (g_font && type >= 0 && type < kFontTypes)
             glyphs = layout(text, type, rdram);
 #endif
         // Run it to its return: the page is hashed right after, so it must be complete.
@@ -619,8 +685,12 @@ namespace
         g_origExtract(rdram, ctx, runtime);
         runtime->eeScheduler().holdCheckpoints(false);
 #if PS2X_HAVE_PGS
+        spaces.restore(rdram);
         if (g_font && !glyphs.empty() && ctx->pc == ret)
             registerPage(rdram, self, glyphs, type);
+        else if (static const bool logIt = std::getenv("PS2X_HD_TEXT_LOG") != nullptr; logIt)
+            std::fprintf(stderr, "[hdtext] not registered: type=%d glyphs=%zu returned=%d '%s'\n", int(type), glyphs.size(),
+                         int(ctx->pc == ret), reinterpret_cast<const char *>(text));
 #endif
     }
 }
@@ -690,9 +760,31 @@ namespace
     }
 
     PS2Runtime::RecompiledFunction g_origKanjiDisp = nullptr;
+    // The same space advance as when the page was built (widenColumnSpaces), while ccKanji::Disp places the letters.
+    SpaceOverride widenDispSpaces(uint8_t *rdram, R5900Context *ctx)
+    {
+        const uint32_t self = GPR_U32(ctx, 4), str = GPR_U32(ctx, 5);
+        if (self == 0u || self >= 0x02000000u - 0x100u || str == 0u || str >= 0x02000000u - 256u)
+            return {};
+        int16_t type = 0;
+        std::memcpy(&type, rdram + self + 0xD4, 2);
+        uint8_t text[257] = {};
+        std::memcpy(text, rdram + str, 256);
+        return widenColumnSpaces(rdram, text, type);
+    }
     void hookKanjiDisp(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         centreLine(rdram, ctx);
+        SpaceOverride spaces = widenDispSpaces(rdram, ctx);
+        if (spaces.addr)
+        {
+            // Run to its return with the changed advance (a thread switch would come back with the normal one).
+            runtime->eeScheduler().holdCheckpoints(true);
+            g_origKanjiDisp(rdram, ctx, runtime);
+            runtime->eeScheduler().holdCheckpoints(false);
+            spaces.restore(rdram);
+            return;
+        }
         g_origKanjiDisp(rdram, ctx, runtime);
     }
     void traceKanjiDisp(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -718,15 +810,15 @@ void ps2xDothackTextInstall(PS2Runtime &runtime)
         g_origKanjiDisp = runtime.lookupFunction(0x0015E380u);
         if (g_origKanjiDisp)
             runtime.replaceFunction(0x0015E380u, &traceKanjiDisp);
+        g_origStrWidth = runtime.lookupFunction(0x0015F2A0u);
+        if (g_origStrWidth)
+            runtime.replaceFunction(0x0015F2A0u, &traceStrWidth);
     }
     else
     {
         g_origKanjiDisp = runtime.lookupFunction(0x0015E380u); // ccKanji::Disp
         if (g_origKanjiDisp)
             runtime.replaceFunction(0x0015E380u, &hookKanjiDisp);
-        g_origStrWidth = runtime.lookupFunction(0x0015F2A0u);
-        if (g_origStrWidth)
-            runtime.replaceFunction(0x0015F2A0u, &traceStrWidth);
     }
     g_origExtract = runtime.lookupFunction(0x0015D490u); // ccKanji::Extract
     if (g_origExtract)

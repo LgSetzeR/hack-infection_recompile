@@ -569,6 +569,22 @@ namespace ps2x::hud
         g_forceNarrowFlag.store(narrow, std::memory_order_relaxed);
     }
 
+    namespace
+    {
+        std::atomic<bool> g_flatScreenFlag{false};
+    }
+    void flatScreen(bool flat)
+    {
+        g_flatScreenFlag.store(flat, std::memory_order_relaxed);
+    }
+    bool flatPicture()
+    {
+        if (g_flatScreenFlag.load(std::memory_order_relaxed))
+            return true;
+        return g_layout != Layout::Off && g_forceNarrowFlag.load(std::memory_order_relaxed) &&
+               !g_sceneShown.load(std::memory_order_relaxed);
+    }
+
     void desktopLayout(bool desktop)
     {
         g_desktopFlag.store(desktop, std::memory_order_relaxed);
