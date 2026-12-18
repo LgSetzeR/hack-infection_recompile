@@ -397,6 +397,7 @@ namespace
 {
     int unwindSuspended(CONTEXT ctx, DWORD64 *pcs, int maxPcs); // below
 }
+extern std::atomic<int64_t> g_ps2GuestIdleAt; // ps2_runtime.cpp
 
 namespace ps2x::sysstats
 {
@@ -424,6 +425,11 @@ namespace ps2x::sysstats
                 // LOCAL DEBUG: samples outside the exe (waits, driver, CRT) by the exe functions that called them.
                 std::map<std::array<DWORD64, 3>, uint32_t> outside;
                 const DWORD64 exeBase = reinterpret_cast<DWORD64>(GetModuleHandleA(nullptr));
+                // LOCAL DEBUG: PS2X_PROFILE_TREE=1: for every function, the share of the samples it was running or waiting for
+                // a function it called, without the game's idle loop (the last vblank wait's spin).
+                static const bool s_tree = std::getenv("PS2X_PROFILE_TREE") != nullptr;
+                std::unordered_map<DWORD64, uint32_t> inclusive;
+                uint32_t busy = 0;
                 uint32_t samples = 0;
                 auto lastPrint = std::chrono::steady_clock::now();
                 for (;;)
@@ -435,6 +441,11 @@ namespace ps2x::sysstats
                     ctx.ContextFlags = CONTEXT_FULL;
                     const bool ok = GetThreadContext(target, &ctx) != 0;
                     std::array<DWORD64, 3> callers{};
+                    DWORD64 tree[48];
+                    int treeCount = 0;
+                    if (s_tree && ok && std::chrono::steady_clock::now().time_since_epoch().count() -
+                                                g_ps2GuestIdleAt.load(std::memory_order_relaxed) > 100000)
+                        treeCount = unwindSuspended(ctx, tree, 48);
                     const bool inExe = ok && ctx.Rip >= exeBase && ctx.Rip - exeBase < 0x40000000ull;
                     if (ok && !inExe)
                     {
@@ -446,6 +457,21 @@ namespace ps2x::sysstats
                                 callers[k++] = pcs[i];
                     }
                     ResumeThread(target);
+                    if (treeCount)
+                    {
+                        ++busy;
+                        int kept = 0;
+                        for (int i = 0; i < treeCount; ++i)
+                        {
+                            DWORD64 base = 0;
+                            if (PRUNTIME_FUNCTION entry = RtlLookupFunctionEntry(tree[i], &base, nullptr))
+                                tree[kept++] = base + entry->BeginAddress;
+                        }
+                        std::sort(tree, tree + kept);
+                        for (int i = 0; i < kept; ++i)
+                            if (i == 0 || tree[i] != tree[i - 1])
+                                ++inclusive[tree[i]];
+                    }
                     if (ok)
                     {
                         ++hist[ctx.Rip];
@@ -507,6 +533,19 @@ namespace ps2x::sysstats
                             std::fprintf(stderr, "[prof %s]  outside the exe %5.1f%% from %s\n", name.c_str(),
                                          100.0 * rankedChains[i].first / samples, rankedChains[i].second.c_str());
                         outside.clear();
+                    }
+                    if (s_tree && busy)
+                    {
+                        std::vector<std::pair<uint32_t, DWORD64>> rankedTree;
+                        for (const auto &[start, count] : inclusive)
+                            rankedTree.push_back({count, start});
+                        std::sort(rankedTree.rbegin(), rankedTree.rend());
+                        std::fprintf(stderr, "[tree %s] busy %.0f%% of %u samples\n", name.c_str(), 100.0 * busy / samples, samples);
+                        for (size_t i = 0; i < rankedTree.size() && i < 90u; ++i)
+                            std::fprintf(stderr, "[tree %s] %5.1f%% %s\n", name.c_str(), 100.0 * rankedTree[i].first / busy,
+                                         sampleFunctionName(rankedTree[i].second).substr(0, 110).c_str());
+                        inclusive.clear();
+                        busy = 0;
                     }
                     if (std::getenv("PS2X_PROFILE_LINES"))
                     {

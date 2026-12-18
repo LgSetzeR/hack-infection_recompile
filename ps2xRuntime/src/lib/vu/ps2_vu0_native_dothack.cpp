@@ -9,7 +9,8 @@
 // Here they run as plain code that leaves the same state the interpreter does (registers, ACC, MAC and status flags,
 // the corners written to VU0 data memory), bit for bit: the interpreter computes in IEEE floats and only treats
 // results at the edges of the float range specially, so the native code declines (the interpreter runs instead)
-// when an operand or a result is denormal, infinite or NaN. It also declines when VU0 code memory does not hold
+// when an operand is denormal, infinite or NaN, or a sum is. Products too small or too large become what the VU makes
+// of them (the shadow matrix has a column of about 1e-37 that makes such products for every character). It also declines when VU0 code memory does not hold
 // exactly the game's micro program (hash of 0x000..0x2d0).
 //
 // PS2X_VU0_NATIVE=0 turns it off; PS2X_VU0_NATIVE_CHECK=1 runs both and reports any difference.
@@ -81,6 +82,31 @@ namespace ps2x::vu0n
         // -0 into +0 under the VU rounding).
         volatile float g_zero = 0.0f;
 
+        // Flags of a result whose exact value is known, and the value the VU keeps: tiny becomes zero (Z and U), huge
+        // the largest float (O). The interpreter's normalizeFmacExactResult.
+        uint32_t settle(float &value, double exact)
+        {
+            const uint32_t e = (bitsOf(value) >> 23) & 0xFFu;
+            if (e >= 2u && e <= 253u)
+                return (bitsOf(value) & 0x80000000u) ? 2u : 0u;
+            const bool negative = std::signbit(exact);
+            const double magnitude = std::fabs(exact);
+            uint32_t flags = negative ? 2u : 0u, bits = negative ? 0x80000000u : 0u;
+            if (magnitude == 0.0)
+                flags |= 1u;
+            else if (magnitude > static_cast<double>(std::numeric_limits<float>::max()))
+            {
+                flags |= 8u;
+                bits |= 0x7F7FFFFFu;
+            }
+            else if (magnitude < static_cast<double>(std::numeric_limits<float>::min()))
+                flags |= 5u;
+            else
+                return flags;
+            std::memcpy(&value, &bits, 4);
+            return flags;
+        }
+
         struct Flags
         {
             uint32_t status; // the VU status register as it goes
@@ -102,6 +128,10 @@ namespace ps2x::vu0n
                         m |= kLane[c];
                     if (f & 2u)
                         m |= kLane[c] << 4;
+                    if (f & 4u)
+                        m |= kLane[c] << 8;
+                    if (f & 8u)
+                        m |= kLane[c] << 12;
                     current |= f;
                 }
                 mac = m;
@@ -111,14 +141,12 @@ namespace ps2x::vu0n
 
         // acc + a * b for one lane as the interpreter computes it, with its flags: the IEEE result, except that a
         // result of zero takes its flags from the exact sum (the interpreter's exact path for small results).
-        float productSum(float acc, float a, float b, uint32_t &flags, uint32_t &sticky, bool &bad)
+        float productSum(float acc, float a, float b, uint32_t &flags, uint32_t &sticky)
         {
-            const float product = a * b;
+            float product = a * b;
             // The build compiles the interpreter with /fp:fast /arch:AVX2, so its acc + a * b is one fused multiply-add.
-            const float result = std::fma(a, b, acc);
-            if (!plain(product))
-                bad = true;
-            sticky |= laneFlags(product);
+            float result = std::fma(a, b, acc);
+            sticky |= settle(product, static_cast<double>(a) * static_cast<double>(b));
             const uint32_t expResult = (bitsOf(result) >> 23) & 0xFFu;
             const uint32_t expAcc = (bitsOf(acc) >> 23) & 0xFFu;
             if (expResult >= 2u && expResult <= 253u && expAcc <= expResult + 16u)
@@ -126,19 +154,15 @@ namespace ps2x::vu0n
                 flags = laneFlags(result);
                 return result;
             }
-            const long double exact = std::fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(acc));
-            const long double magnitude = std::fabs(exact);
-            if (magnitude != 0.0L && (magnitude < static_cast<long double>(std::numeric_limits<float>::min()) ||
-                                      magnitude > static_cast<long double>(std::numeric_limits<float>::max())))
-                bad = true;
-            flags = (std::signbit(exact) ? 2u : 0u) | (magnitude == 0.0L ? 1u : 0u);
-            if (magnitude == 0.0L)
+            const double exact = std::fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(acc));
+            if (exact != 0.0 && expResult >= 2u && expResult <= 253u)
             {
-                const uint32_t zero = std::signbit(exact) ? 0x80000000u : 0u;
-                float z;
-                std::memcpy(&z, &zero, 4);
-                return z;
+                flags = std::signbit(exact) ? 2u : 0u;
+                return result;
             }
+            if (exact == 0.0)
+                result = 0.0f;
+            flags = settle(result, exact);
             return result;
         }
 
@@ -194,17 +218,36 @@ namespace ps2x::vu0n
             ~RoundTowardZero() { _mm_setcsr(saved); }
         } rounding;
         const bool shadow = startPC == 0x000u;
-        if ((!shadow && startPC != 0x0f8u) || !codeMatches(code))
+        // LOCAL DEBUG: PS2X_VU0_NATIVE_WHY=1 counts why programs are left to the interpreter.
+        static const bool s_why = std::getenv("PS2X_VU0_NATIVE_WHY") != nullptr;
+        const auto decline = [&](int reason, const float *v = nullptr)
+        {
+            if (s_why)
+            {
+                static uint64_t s_count[6] = {}, s_all = 0;
+                ++s_count[reason];
+                if (v && s_count[reason] <= 12u)
+                    std::fprintf(stderr, "[vu0-why] reason %d start %03x values %.9g %.9g %.9g %.9g\n", reason, startPC, v[0], v[1], v[2], v[3]);
+                if (++s_all % 20000u == 0u)
+                    std::fprintf(stderr, "[vu0-why] other program %llu, code differs %llu, inputs %llu, corner %llu, result %llu | ran %llu\n",
+                                 (unsigned long long)s_count[0], (unsigned long long)s_count[1], (unsigned long long)s_count[2],
+                                 (unsigned long long)s_count[3], (unsigned long long)s_count[4], (unsigned long long)g_runs.load());
+            }
             return false;
+        };
+        if (!shadow && startPC != 0x0f8u)
+            return decline(0);
+        if (!codeMatches(code))
+            return decline(1);
         for (int r : {1, 2, 3, 4, 13, 14, 15, 16})
             if (!plainVec(ctx->vu0_vf[r], 0xFu))
-                return false;
+                return decline(2, reinterpret_cast<const float *>(&ctx->vu0_vf[r]));
         for (int r : {18, 19})
             if (!plainVec(ctx->vu0_vf[r], 0xEu))
-                return false;
+                return decline(2, reinterpret_cast<const float *>(&ctx->vu0_vf[r]));
         if (shadow && (!plainVec(ctx->vu0_vf[20], 0xFu) || !plainVec(ctx->vu0_vf[21], 0xEu) ||
                        !plainVec(ctx->vu0_vf[19], 0x1u) || !plainVec(ctx->vu0_vf[18], 0x1u)))
-            return false;
+            return decline(2);
 
         Flags fl;
         fl.status = ctx->vu0_status;
@@ -251,23 +294,27 @@ namespace ps2x::vu0n
             std::memcpy(v, data + i * 16u, 16);
             vf[20] = _mm_loadu_ps(v); // LQI.xyzw vf20, (vi2++)
             if (!plain(v[0]) || !plain(v[1]) || !plain(v[2]))
-                return false;
+                return decline(3, v);
             float m1[4], m2[4], m3[4], m4[4];
             _mm_storeu_ps(m1, vf[1]);
             _mm_storeu_ps(m2, vf[2]);
             _mm_storeu_ps(m3, vf[3]);
             _mm_storeu_ps(m4, vf[4]);
             // MULAx.xyzw ACC, vf1, vf20x
+            uint32_t productFlags[4];
             for (int c = 0; c < 4; ++c)
+            {
                 acc[c] = m1[c] * v[0];
-            fl.op(acc, 0xFu);
+                productFlags[c] = settle(acc[c], static_cast<double>(m1[c]) * static_cast<double>(v[0]));
+            }
+            fl.op(acc, 0xFu, 0u, productFlags);
             // MADDAy.xyzw ACC, vf2, vf20y and MADDAz.xyzw ACC, vf3, vf20z
             for (const auto &[col, s] : {std::pair<const float *, float>{m2, v[1]}, std::pair<const float *, float>{m3, v[2]}})
             {
                 uint32_t flags[4], sticky = 0;
                 float r[4];
                 for (int c = 0; c < 4; ++c)
-                    r[c] = productSum(acc[c], col[c], s, flags[c], sticky, fl.bad);
+                    r[c] = productSum(acc[c], col[c], s, flags[c], sticky);
                 fl.op(r, 0xFu, sticky, flags);
                 std::memcpy(acc, r, sizeof(r));
             }
@@ -276,7 +323,7 @@ namespace ps2x::vu0n
             {
                 uint32_t flags[4], sticky = 0;
                 for (int c = 0; c < 4; ++c)
-                    t[c] = productSum(acc[c], m4[c], 1.0f, flags[c], sticky, fl.bad);
+                    t[c] = productSum(acc[c], m4[c], 1.0f, flags[c], sticky);
                 fl.op(t, 0xFu, sticky, flags);
                 vf[21] = _mm_loadu_ps(t);
             }
@@ -286,9 +333,12 @@ namespace ps2x::vu0n
                 float r[4];
                 _mm_storeu_ps(r, vf[28 + k]);
                 const float s[2] = {lane(vf[13 + k], 0), lane(vf[13 + k], 1)};
-                r[0] = s[0] * t[3];
-                r[1] = s[1] * t[3];
-                fl.op(r, 0xCu);
+                for (int c = 0; c < 2; ++c)
+                {
+                    r[c] = s[c] * t[3];
+                    productFlags[c] = settle(r[c], static_cast<double>(s[c]) * static_cast<double>(t[3]));
+                }
+                fl.op(r, 0xCu, 0u, productFlags);
                 vf[28 + k] = _mm_loadu_ps(r);
             }
             // SUBA.xyw: vf28 - vf21, vf21 - vf29, vf30 - vf21, vf21 - vf31
@@ -314,7 +364,7 @@ namespace ps2x::vu0n
             vi10 |= vi11 | vi12;
         }
         if (fl.bad)
-            return false;
+            return decline(4, acc);
 
         const uint32_t vi1 = vi10 != 0xdd0u ? 0u : (vi9 == 0xd0u ? 1u : 2u);
         for (int r = 1; r < 32; ++r)

@@ -523,8 +523,8 @@ namespace ps2x::settings
                  "Processa a geometria em paralelo com a lógica do jogo, como no console.", Kind::Bool, "true",
                  "PS2X_VIF1_THREAD", {}, {}, 0, 0, nullptr, false});
             add({"performance", "vu1_threads", "Threads do VU1",
-                 "Programas do VU1 em paralelo, mesmo resultado; cerca de +10% em batalha. Automático usa 3 com 8 "
-                 "ou mais núcleos lógicos.", Kind::Choice, "auto", "PS2X_VU1_THREADS", {"auto", "0", "2", "3", "4"},
+                 "Programas do VU1 em paralelo, mesmo resultado. Automático = desligado: neste jogo as threads "
+                 "deixavam as dungeons travando.", Kind::Choice, "auto", "PS2X_VU1_THREADS", {"auto", "0", "2", "3", "4"},
                  {"Automático", "Desligado", "2", "3", "4"}, 0, 0, nullptr, false});
             add({"performance", "vu1_depth", "Execuções do VU1 adiantadas",
                  "Quantas execuções do VU1 podem começar antes das anteriores terminarem.", Kind::Number, "0",

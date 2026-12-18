@@ -2,6 +2,7 @@
 #define PS2_GS_PGS_H
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 struct GSRegisters;
@@ -41,6 +42,8 @@ namespace ps2x::pgs
     // The newest scanout copied back, RGBA8; false when none arrived since the last call. In
     // field mode (SMODE2 INT and FFMD) it is the field as drawn, for the caller to weave.
     bool takeFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height, bool &field);
+    // Waits up to `ms` for a new picture (so the window thread neither spins nor redraws the same one).
+    void waitFrame(double ms);
     // PCSX2 backend: pictures finished ever, thrown away because the window queue was full, and waiting now.
     void frameStats(uint64_t &produced, uint64_t &dropped, uint64_t &waiting);
     // Waits for every queued draw and copies GS local memory (sizeBytes from address 0) to dst.
@@ -52,13 +55,24 @@ namespace ps2x::pgs
     // The EE wrote CSR.RESET (PCSX2 backend: resets its GIF parser and draw state, not graphics memory).
     void resetGs();
     void shutdown();
+    // LOCAL PATCH: GS recordings for tests (no game needed to play one back).
+    // PS2X_GS_RECORD=<file>: from vsync PS2X_GS_RECORD_FROM on, PS2X_GS_RECORD_COUNT (300) vsyncs of what the game sent to
+    // the GS, starting with the GS memory and registers. PS2X_GS_REPLAY=<file>: plays it in a loop, through the same GS
+    // thread and window, at 60 vsyncs a second for PS2X_GS_REPLAY_SECS (20), or as fast as it goes (PS2X_GS_REPLAY_FAST=1).
+    bool replaying();
+    uint64_t replayTick();
+    void replayRun(const std::function<bool()> &stop);
 #else
+    inline bool replaying() { return false; }
+    inline uint64_t replayTick() { return 0; }
+    inline void replayRun(const std::function<bool()> &) {}
     inline bool active() { return false; }
     inline bool exclusive() { return false; }
     inline void setRegisters(GSRegisters *) {}
     inline void gifTransfer(uint32_t, const uint8_t *, uint32_t) {}
     inline void vsync() {}
     inline bool takeFrame(std::vector<uint8_t> &, uint32_t &, uint32_t &, bool &) { return false; }
+    inline void waitFrame(double) {}
     inline void frameStats(uint64_t &produced, uint64_t &dropped, uint64_t &waiting) { produced = dropped = waiting = 0; }
     inline bool readVram(uint8_t *, uint32_t) { return false; }
     inline uint64_t hdTextureKey(uint32_t, uint32_t) { return 0; }

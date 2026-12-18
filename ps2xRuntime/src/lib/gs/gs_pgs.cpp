@@ -1,6 +1,7 @@
 #include "runtime/gs/gs_pgs.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_settings.h"
+#include "runtime/ps2_sysstats.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 
@@ -132,6 +133,12 @@ namespace ps2x::pgs
             uint32_t field = 0;
             Readback ring[3];
             uint32_t next = 0;
+            std::vector<uint8_t> scratch; // the picture being converted (GS thread)
+            // LOCAL PATCH: the finished picture has a lock of its own, held only to swap buffers. With `mutex` (held by the
+            // GS thread nearly all the time in a heavy scene, waits for the GPU included) the window got its turn once
+            // every 0.3 - 1.5 s: the game ran at 50-60 fps while the player saw 3.
+            std::mutex frameMutex;
+            std::condition_variable frameReady; // waitFrame
             std::vector<uint8_t> frame;
             uint32_t frameWidth = 0;
             uint32_t frameHeight = 0;
@@ -438,8 +445,8 @@ namespace ps2x::pgs
         {
             const auto *src = static_cast<const uint32_t *>(s.device.map_host_buffer(*slot.buffer, MEMORY_ACCESS_READ_BIT));
             const size_t count = static_cast<size_t>(slot.width) * slot.height;
-            s.frame.resize(count * 4u);
-            uint32_t *dst = reinterpret_cast<uint32_t *>(s.frame.data());
+            s.scratch.resize(count * 4u);
+            uint32_t *dst = reinterpret_cast<uint32_t *>(s.scratch.data());
             const bool bgra = slot.format == VK_FORMAT_B8G8R8A8_UNORM || slot.format == VK_FORMAT_B8G8R8A8_SRGB;
             // Two plain loops (no per-pixel branch) so the compiler vectorises them: 18 MB a frame at 4x.
             if (bgra)
@@ -456,10 +463,15 @@ namespace ps2x::pgs
                     dst[i] = src[i] | 0xFF000000u;
             }
             s.device.unmap_host_buffer(*slot.buffer, MEMORY_ACCESS_READ_BIT);
-            s.frameWidth = slot.width;
-            s.frameHeight = slot.height;
-            s.frameField = slot.field;
-            s.frameFresh = true;
+            {
+                std::lock_guard<std::mutex> lock(s.frameMutex);
+                s.frame.swap(s.scratch);
+                s.frameWidth = slot.width;
+                s.frameHeight = slot.height;
+                s.frameField = slot.field;
+                s.frameFresh = true;
+            }
+            s.frameReady.notify_one();
             slot.pending = false;
             slot.image.reset();
             slot.fence.reset();
@@ -879,9 +891,64 @@ namespace ps2x::pgs
         }
         if (result.image)
             readbackLocked(s, result, field);
+        // PS2X_GS_REPLAY_DUMP=<dir>: every 30th picture of a replay as <vsync>.ppm (waits for it: same file, same picture).
+        static const char *s_dump = std::getenv("PS2X_GS_REPLAY_DUMP");
+        if (s_dump && result.image && priv.vsyncTick % 30u == 0u)
+        {
+            Readback &slot = s.ring[(s.next + 2u) % 3u];
+            if (slot.pending && slot.fence)
+            {
+                slot.fence->wait();
+                consumeLocked(s, slot);
+                std::lock_guard<std::mutex> lock(s.frameMutex);
+                if (FILE *f = std::fopen((std::string(s_dump) + "/" + std::to_string(priv.vsyncTick) + ".ppm").c_str(), "wb"))
+                {
+                    std::fprintf(f, "P6 %u %u 255\n", s.frameWidth, s.frameHeight);
+                    std::vector<uint8_t> rgb;
+                    rgb.reserve(size_t(s.frameWidth) * s.frameHeight * 3u);
+                    for (size_t i = 0; i + 3 < s.frame.size(); i += 4)
+                        rgb.insert(rgb.end(), {s.frame[i], s.frame[i + 1], s.frame[i + 2]});
+                    std::fwrite(rgb.data(), 1, rgb.size(), f);
+                    std::fclose(f);
+                }
+            }
+        }
         if (g_ps2PostfxDepthWanted.load(std::memory_order_relaxed))
             readDepthLocked(s, priv);
         savePipelineCacheLocked(s, false);
+        // LOCAL DEBUG: PS2X_PGS_GPU_TIMES=1: GPU time per kind of work, and how much was drawn, every 300 vsyncs.
+        static const bool s_gpuTimes = std::getenv("PS2X_PGS_GPU_TIMES") != nullptr;
+        if (s_gpuTimes)
+        {
+            static uint32_t s_n = 0;
+            static double s_last[int(TimestampType::Count)] = {};
+            static uint64_t s_prims = 0, s_passes = 0, s_copies = 0;
+            if (s_n == 0)
+            {
+                DebugMode mode = {};
+                mode.timestamps = true;
+                s.gs.set_debug_mode(mode);
+            }
+            const FlushStats stats = s.gs.consume_flush_stats();
+            s_prims += stats.num_primitives;
+            s_passes += stats.num_render_passes;
+            s_copies += stats.num_copies;
+            if (++s_n % 300u == 0u)
+            {
+                static const char *kNames[] = {"host sync", "vram copy", "palette", "texture upload", "triangle setup", "binning",
+                                               "shading", "readback", "vsync"};
+                std::fprintf(stderr, "[gpu-times] ms/vsync:");
+                for (int i = 0; i < int(TimestampType::Count); ++i)
+                {
+                    const double t = s.gs.get_accumulated_timestamps(TimestampType(i));
+                    std::fprintf(stderr, " %s %.2f", kNames[i], (t - s_last[i]) * 1000.0 / 300.0);
+                    s_last[i] = t;
+                }
+                std::fprintf(stderr, " | per vsync: %llu primitives, %llu passes, %llu copies\n", (unsigned long long)(s_prims / 300),
+                             (unsigned long long)(s_passes / 300), (unsigned long long)(s_copies / 300));
+                s_prims = s_passes = s_copies = 0;
+            }
+        }
         // LOCAL DEBUG: PS2X_PGS_SYNC=1 waits for the GPU every frame (a software Vulkan driver falls behind and queues
         // work without bound otherwise).
         static const bool s_sync = std::getenv("PS2X_PGS_SYNC") != nullptr;
@@ -896,7 +963,7 @@ namespace ps2x::pgs
     // (default 2) or 64 MiB behind.
     namespace
     {
-        enum : uint32_t { RecGif = 1, RecVsync = 2 };
+        enum : uint32_t { RecGif = 1, RecVsync = 2, RecState = 3 };
         struct RecHeader
         {
             uint32_t kind, path, size, pad;
@@ -931,8 +998,65 @@ namespace ps2x::pgs
                                              .count());
         }
 
+        // PS2X_GS_RECORD / PS2X_GS_REPLAY (gs_pgs.h). The file: "GSREC2", the register state, 4 MiB of GS memory, then the
+        // queue's records as they are.
+        constexpr char kRecordMagic[8] = {'G', 'S', 'R', 'E', 'C', '2', 0, 0};
+        constexpr size_t kVramBytes = 4u * 1024u * 1024u;
+        static_assert(std::is_trivially_copyable_v<RegisterState>);
+        std::vector<uint8_t> g_replayData; // the whole file
+        constexpr size_t kReplayRecords = sizeof(kRecordMagic) + sizeof(RegisterState) + kVramBytes;
+
+        // GS thread, before a record is played (and after it, for a VSync): writes it to the recording.
+        void recordNote(State &s, const RecHeader &h, const uint8_t *payload, bool after)
+        {
+            static const char *s_path = std::getenv("PS2X_GS_RECORD");
+            if (!s_path || !*s_path)
+                return;
+            static const auto number = [](const char *name, uint64_t fallback)
+            { const char *v = std::getenv(name); return v ? std::strtoull(v, nullptr, 10) : fallback; };
+            static const uint64_t s_from = number("PS2X_GS_RECORD_FROM", 0);
+            static uint64_t s_left = number("PS2X_GS_RECORD_COUNT", 300);
+            static FILE *s_file = nullptr;
+            if (!s_left)
+                return;
+            if (!after)
+            {
+                if (s_file)
+                {
+                    std::fwrite(&h, sizeof(h), 1, s_file);
+                    std::fwrite(payload, 1, (h.size + 15u) & ~15u, s_file);
+                }
+                return;
+            }
+            if (!s_file)
+            {
+                Priv priv;
+                std::memcpy(&priv, payload, sizeof(priv));
+                if (priv.vsyncTick < s_from)
+                    return;
+                s_file = std::fopen(s_path, "wb");
+                if (!s_file)
+                {
+                    s_left = 0;
+                    return;
+                }
+                std::lock_guard<std::mutex> lock(s.mutex);
+                s.gs.flush();
+                std::fwrite(kRecordMagic, 1, sizeof(kRecordMagic), s_file);
+                std::fwrite(&s.gs.get_register_state(), sizeof(RegisterState), 1, s_file);
+                std::fwrite(s.gs.map_vram_read(0, kVramBytes), 1, kVramBytes, s_file);
+                return;
+            }
+            if (--s_left == 0)
+            {
+                std::fclose(s_file);
+                std::fprintf(stderr, "[gs-record] done: %s\n", s_path);
+            }
+        }
+
         void gsThreadMain()
         {
+            ps2x::sysstats::startProfilerForCurrentThread("PGS thread"); // only with PS2X_PROFILE
             GsQueue &q = gsQueue();
             State &s = state();
             std::vector<uint8_t> batch;
@@ -957,7 +1081,21 @@ namespace ps2x::pgs
                     std::memcpy(&h, batch.data() + off, sizeof(h));
                     const uint8_t *payload = batch.data() + off + sizeof(h);
                     off += sizeof(h) + ((h.size + 15u) & ~15u);
-                    if (h.kind == RecGif)
+                    recordNote(s, h, payload, false);
+                    if (h.kind == RecState)
+                    {
+                        std::lock_guard<std::mutex> lock(s.mutex);
+                        if (startLocked(s))
+                        {
+                            const uint8_t *at = g_replayData.data() + sizeof(kRecordMagic);
+                            s.gs.flush();
+                            std::memcpy(&s.gs.get_register_state(), at, sizeof(RegisterState));
+                            std::memcpy(s.gs.map_vram_write(0, kVramBytes), at + sizeof(RegisterState), kVramBytes);
+                            s.gs.end_vram_write(0, kVramBytes);
+                            s.gs.clobber_register_state();
+                        }
+                    }
+                    else if (h.kind == RecGif)
                     {
                         std::lock_guard<std::mutex> lock(s.mutex);
                         gifTransferLocked(s, h.path, payload, h.size);
@@ -975,6 +1113,7 @@ namespace ps2x::pgs
                             --q.queuedVsyncs;
                         }
                         q.space.notify_all();
+                        recordNote(s, h, payload, true);
                     }
                 }
                 const uint64_t t1 = nowNs();
@@ -1069,6 +1208,105 @@ namespace ps2x::pgs
         }
     }
 
+    static std::atomic<uint64_t> g_replayTick{0};
+
+    bool replaying()
+    {
+        static const bool s_replay = []() { const char *v = std::getenv("PS2X_GS_REPLAY"); return v && *v; }();
+        return s_replay;
+    }
+
+    uint64_t replayTick() { return g_replayTick.load(std::memory_order_relaxed); }
+
+    void replayRun(const std::function<bool()> &stop)
+    {
+        const char *path = std::getenv("PS2X_GS_REPLAY");
+        {
+            std::ifstream in(path, std::ios::binary | std::ios::ate);
+            if (in)
+            {
+                g_replayData.resize(static_cast<size_t>(in.tellg()));
+                in.seekg(0);
+                in.read(reinterpret_cast<char *>(g_replayData.data()), static_cast<std::streamsize>(g_replayData.size()));
+            }
+        }
+        if (g_replayData.size() <= kReplayRecords || std::memcmp(g_replayData.data(), kRecordMagic, sizeof(kRecordMagic)) != 0 ||
+            !threaded())
+        {
+            std::fprintf(stderr, "[gs-replay] cannot play %s\n", path);
+            return;
+        }
+        const char *secsEnv = std::getenv("PS2X_GS_REPLAY_SECS");
+        const double secs = secsEnv ? std::atof(secsEnv) : 20.0;
+        const bool fast = std::getenv("PS2X_GS_REPLAY_FAST") != nullptr;
+        enqueue(RecState, 0u, g_replayData.data(), 0u);
+        drain(); // the device starts here (shaders): not counted
+        using clock = std::chrono::steady_clock;
+        const auto start = clock::now();
+        auto next = start;
+        const auto period = std::chrono::nanoseconds(16683333);
+        size_t off = kReplayRecords;
+        // PS2X_GS_REPLAY_FAST=<n>: the first pass (textures loading) is not timed, then n whole passes are, so two runs
+        // always compare the same work.
+        const uint64_t wantedPasses = fast ? std::max<uint64_t>(1, std::strtoull(std::getenv("PS2X_GS_REPLAY_FAST"), nullptr, 10)) : 0;
+        uint64_t passes = 0, passVsyncs = 0;
+        auto passStart = start;
+        uint64_t vsyncs = 0, late = 0;
+        while (!stop() && std::chrono::duration<double>(clock::now() - start).count() < secs)
+        {
+            RecHeader h;
+            if (off + sizeof(h) > g_replayData.size())
+            {
+                off = kReplayRecords;
+                if (fast)
+                {
+                    drain();
+                    if (passes == 0)
+                    {
+                        passStart = clock::now();
+                        passVsyncs = vsyncs;
+                    }
+                    else if (passes == wantedPasses)
+                    {
+                        const double ms = std::chrono::duration<double, std::milli>(clock::now() - passStart).count();
+                        std::fprintf(stderr, "[gs-replay] %.2f ms per vsync (%llu timed)\n", ms / double(vsyncs - passVsyncs),
+                                     (unsigned long long)(vsyncs - passVsyncs));
+                        break;
+                    }
+                    ++passes;
+                }
+                enqueue(RecState, 0u, g_replayData.data(), 0u);
+            }
+            std::memcpy(&h, g_replayData.data() + off, sizeof(h));
+            const size_t bytes = sizeof(h) + ((h.size + 15u) & ~15u);
+            if (off + bytes > g_replayData.size())
+            {
+                off = g_replayData.size();
+                continue;
+            }
+            enqueue(h.kind, h.path, g_replayData.data() + off + sizeof(h), h.size);
+            off += bytes;
+            if (h.kind != RecVsync)
+                continue;
+            ++vsyncs;
+            g_replayTick.fetch_add(1, std::memory_order_relaxed);
+            if (fast)
+                continue;
+            next += period;
+            const auto now = clock::now();
+            if (now > next + period)
+            {
+                ++late; // behind: the game would run slow here
+                next = now;
+            }
+            std::this_thread::sleep_until(next);
+        }
+        drain();
+        const double took = std::chrono::duration<double>(clock::now() - start).count();
+        std::fprintf(stderr, "[gs-replay] %llu vsyncs in %.1f s = %.1f per second, %llu late\n", (unsigned long long)vsyncs, took,
+                     vsyncs / took, (unsigned long long)late);
+    }
+
     void gifTransfer(uint32_t path, const uint8_t *data, uint32_t sizeBytes)
     {
         if (ps2x::pcsx2gs::wanted())
@@ -1127,7 +1365,7 @@ namespace ps2x::pgs
         if (ps2x::pcsx2gs::wanted())
             return ps2x::pcsx2gs::takeFrame(rgba, width, height, field);
         State &s = state();
-        std::lock_guard<std::mutex> lock(s.mutex);
+        std::lock_guard<std::mutex> lock(s.frameMutex); // never s.mutex: see State::frameMutex
         if (!s.frameFresh)
             return false;
         rgba.swap(s.frame);
@@ -1136,6 +1374,13 @@ namespace ps2x::pgs
         field = s.frameField;
         s.frameFresh = false;
         return true;
+    }
+
+    void waitFrame(double ms)
+    {
+        State &s = state();
+        std::unique_lock<std::mutex> lock(s.frameMutex);
+        s.frameReady.wait_for(lock, std::chrono::duration<double, std::milli>(ms), [&s]() { return s.frameFresh; });
     }
 
     bool readVram(uint8_t *dst, uint32_t sizeBytes)

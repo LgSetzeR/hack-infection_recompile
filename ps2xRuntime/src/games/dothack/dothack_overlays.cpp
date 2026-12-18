@@ -40,6 +40,9 @@ void ps2xDothackSubtitlesInstall(PS2Runtime &runtime, uint8_t *rdram); // dothac
 
 float ps2xWidescreenFactor(); // ps2_runtime.cpp
 
+extern std::atomic<int64_t> g_ps2GuestIdleAt;
+extern std::atomic<uint64_t> g_ps2GuestIdleNs; // ps2_runtime.cpp: the game's idle loop
+
 namespace
 {
     constexpr uint32_t kOverlayBase = 0x00400800u;
@@ -307,7 +310,8 @@ namespace
             return;
         }
         g_current = kind;
-        ps2x::hud::forceNarrow(kind == 2 || kind == 3 || kind == 4); // widescreen: the title menus, the desktop and The World login are 2D screens (ps2x::hud)
+        ps2x::hud::forceNarrow(kind == 2 || kind == 3 || kind == 4);
+        ps2x::hud::flatScreen(kind == 3 || kind == 4); // the desktop and the login: all interface, no post effects on it // widescreen: the title menus, the desktop and The World login are 2D screens (ps2x::hud)
         ps2x::hud::desktopLayout(kind == 3);
         ps2x::hud::loginLayout(kind == 4);
         std::fprintf(stderr, "[dothack] overlay %s (kind %d) active\n", name, kind);
@@ -1565,6 +1569,117 @@ namespace
         }
     }
 
+    // The water of the towns (waterUVModifi2, gcmn 0x5025D0) projects every vertex to the screen to take the picture
+    // behind it as its texture: six guest calls a vertex, a fifth of the game thread in Mac Anu, twice per logic frame.
+    // At the loop's first call (sceVu0ScaleVector, returning to 0x502780) all vertices but the last are done here with
+    // the same arithmetic; the game's own loop then does the last one, so everything it leaves behind is its own.
+    // PS2X_DOTHACK_WATER=0 turns it off, =check does nothing but compare with what the game computes.
+    constexpr uint32_t kScaleVector = 0x001108D0u;
+    constexpr uint32_t kWaterLoopReturn = 0x00502780u;
+    PS2Runtime::RecompiledFunction g_origScaleVector = nullptr;
+
+    struct WaterVertex
+    {
+        uint32_t address = 0;
+        uint16_t u = 0, v = 0;
+    };
+
+    inline uint16_t waterUnsigned(float f) // the game's fptoui
+    {
+        return f > 0.0f ? static_cast<uint16_t>(f >= 4294967296.0f ? 0xFFFFFFFFu : static_cast<uint32_t>(static_cast<int64_t>(f))) : 0u;
+    }
+
+    // Vertex `index` of the water being worked on (work area at s0, object at s1), as the loop body computes it.
+    WaterVertex waterVertex(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, const __m128 *object, const __m128 *screen,
+                            uint32_t vertices, uint32_t out, uint32_t index, __m128 scale)
+    {
+        (void)runtime;
+        const auto apply = [](const __m128 *m, __m128 p)
+        {
+            __m128 acc = PS2_VMUL(m[0], _mm_shuffle_ps(p, p, _MM_SHUFFLE(0, 0, 0, 0)));
+            acc = PS2_VADD(acc, PS2_VMUL(m[1], _mm_shuffle_ps(p, p, _MM_SHUFFLE(1, 1, 1, 1))));
+            acc = PS2_VADD(acc, PS2_VMUL(m[2], _mm_shuffle_ps(p, p, _MM_SHUFFLE(2, 2, 2, 2))));
+            return PS2_VADD(acc, PS2_VMUL(m[3], _mm_shuffle_ps(p, p, _MM_SHUFFLE(3, 3, 3, 3))));
+        };
+        const uint32_t from = vertices + index * 6u;
+        const auto coordinate = [&](uint32_t at) { return static_cast<float>(static_cast<int16_t>(READ16(at))); };
+        __m128 p = PS2_VMUL(_mm_set_ps(0.0f, coordinate(from + 4u), coordinate(from + 2u), coordinate(from)), scale);
+        p = _mm_blend_ps(p, _mm_set1_ps(1.0f), 8);
+        const __m128 clip = apply(screen, apply(object, p));
+        const float q = ps2_vu0_div(1.0f, _mm_cvtss_f32(_mm_shuffle_ps(clip, clip, _MM_SHUFFLE(3, 3, 3, 3))));
+        const __m128i fixed = _mm_cvttps_epi32(_mm_mul_ps(PS2_VMUL(clip, _mm_set1_ps(q)), _mm_set1_ps(16.0f)));
+        const float x = static_cast<float>(_mm_extract_epi32(fixed, 0) / 16) - 1792.0f;
+        const float y = static_cast<float>(_mm_extract_epi32(fixed, 1) / 16) - 1824.0f;
+        return {out + index * 4u, waterUnsigned(256.0f * ps2_fpu_div_s(ctx, x, 512.0f)), waterUnsigned(256.0f * ps2_fpu_div_s(ctx, y, 448.0f))};
+    }
+
+    void hookScaleVector(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (GPR_U32(ctx, 31) == kWaterLoopReturn)
+        {
+            static const std::string s_mode = []() { const char *v = std::getenv("PS2X_DOTHACK_WATER"); return std::string(v ? v : ""); }();
+            static std::vector<WaterVertex> s_expected;
+            static uint64_t s_checked = 0, s_wrong = 0;
+            const uint32_t work = GPR_U32(ctx, 16), object = GPR_U32(ctx, 17);
+            const uint32_t index = READ32(work), left = READ32(work + 0x10u);
+            const bool check = s_mode == "check";
+            if (s_mode != "0" && left > 1u && left < 0x10000u && (!check || index == 0u))
+            {
+                if (check)
+                {
+                    for (const WaterVertex &e : s_expected) // the previous water, finished by the game since
+                    {
+                        ++s_checked;
+                        if (READ16(e.address) != e.u || READ16(e.address + 2u) != e.v)
+                            if (++s_wrong <= 8u)
+                                std::fprintf(stderr, "[water] MISMATCH %08X: game %u %u, here %u %u\n", e.address, unsigned(READ16(e.address)),
+                                             unsigned(READ16(e.address + 2u)), e.u, e.v);
+                    }
+                    static uint64_t s_reported = 0;
+                    if (s_checked - s_reported > 200000u)
+                    {
+                        s_reported = s_checked;
+                        std::fprintf(stderr, "[water] checked %llu vertices, %llu wrong\n", (unsigned long long)s_checked, (unsigned long long)s_wrong);
+                    }
+                    s_expected.clear();
+                }
+                __m128 toWorld[4], toScreen[4];
+                for (uint32_t i = 0; i < 4u; ++i)
+                {
+                    toWorld[i] = _mm_castsi128_ps(READ128(object + i * 16u));
+                    toScreen[i] = _mm_castsi128_ps(READ128(work + 0x80u + i * 16u));
+                }
+                const uint32_t vertices = READ32(work + 0x1Cu), out = READ32(work + 0x20u);
+                const __m128 scale = _mm_set1_ps(ctx->f[12]);
+                for (uint32_t i = 0; i + 1u < left; ++i)
+                {
+                    const WaterVertex v = waterVertex(rdram, ctx, runtime, toWorld, toScreen, vertices, out, index + i, scale);
+                    if (check)
+                        s_expected.push_back(v);
+                    else
+                    {
+                        WRITE16(v.address, v.u);
+                        WRITE16(v.address + 2u, v.v);
+                    }
+                }
+                if (!check)
+                {
+                    const uint32_t last = index + left - 1u;
+                    WRITE32(work, last);
+                    WRITE32(work + 0x10u, 1u);
+                    for (uint32_t c = 0; c < 3u; ++c)
+                    {
+                        const float f = static_cast<float>(static_cast<int16_t>(READ16(vertices + last * 6u + c * 2u)));
+                        uint32_t bits;
+                        std::memcpy(&bits, &f, 4);
+                        WRITE32(work + 0x30u + c * 4u, bits);
+                    }
+                }
+            }
+        }
+        g_origScaleVector(rdram, ctx, runtime);
+    }
+
     void hookWakeupThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         EeScheduler &ee = runtime->eeScheduler();
@@ -1598,6 +1713,14 @@ namespace
         if (target && self && target->status == EeThreadStatus::Waiting && target->wait.reason == EeWaitReason::VSync &&
             self->currentPriority > target->currentPriority)
         {
+            // The idle thread's loop (ccThEndProcess): calls close together are time spent waiting for the vblank.
+            static auto s_lastIdle = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();
+            const auto since = std::chrono::duration_cast<std::chrono::nanoseconds>(now - s_lastIdle).count();
+            if (since < 200000)
+                g_ps2GuestIdleNs.fetch_add(static_cast<uint64_t>(since), std::memory_order_relaxed);
+            s_lastIdle = now;
+            g_ps2GuestIdleAt.store(now.time_since_epoch().count(), std::memory_order_relaxed);
             SET_GPR_U32(ctx, 2, static_cast<uint32_t>(targetId));
             ctx->pc = GPR_U32(ctx, 31);
             return;
@@ -2033,6 +2156,9 @@ namespace
         }
         g_originalWakeupThread = runtime.lookupFunction(kWakeupThread);
         runtime.replaceFunction(kWakeupThread, &hookWakeupThread);
+        g_origScaleVector = runtime.lookupFunction(kScaleVector);
+        if (g_origScaleVector)
+            runtime.replaceFunction(kScaleVector, &hookScaleVector);
         runtime.replaceFunction(kMwBload, &hookMwBload);
         ps2xDothackTextInstall(runtime);
         g_origInitializeCppRts = runtime.lookupFunction(kInitializeCppRts);

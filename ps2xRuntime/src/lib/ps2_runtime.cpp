@@ -646,7 +646,7 @@ struct PerfRecorder
     std::chrono::steady_clock::time_point lastNewTime{};
     bool haveLastNew = false;
     uint64_t lastTick = 0;
-    FILE *file = nullptr;
+    bool file = false;
     bool opened = false;
 };
 static PerfRecorder s_perf;
@@ -741,12 +741,71 @@ struct Vif1WaitAddress
 std::vector<Vif1WaitAddress> ps2x_takeVif1WaitAddresses(); // ps2_memory.cpp
 std::string ps2x_takeGuestBlockStats(double seconds, uint64_t minCount); // EeScheduler.cpp
 
+// The rows go to the disk on a thread of their own: the write was made by the window thread, and a slow disk (300 ms when
+// another program keeps it busy) froze the picture.
+struct PerfWriter
+{
+    std::string path;
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::string pending;
+    bool started = false;
+
+    static PerfWriter &instance()
+    {
+        static PerfWriter *s_writer = new PerfWriter; // never destroyed: its thread runs until the process ends
+        return *s_writer;
+    }
+    void add(std::string row)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        pending += row;
+        if (!started)
+        {
+            started = true;
+            std::thread([this]() { run(); }).detach();
+        }
+        wake.notify_one();
+    }
+    void run()
+    {
+        FILE *file = std::fopen(path.c_str(), "w");
+        for (;;)
+        {
+            std::string rows;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                wake.wait(lock, [this]() { return !pending.empty(); });
+                rows.swap(pending);
+            }
+            if (file)
+            {
+                std::fwrite(rows.data(), 1, rows.size(), file);
+                std::fflush(file);
+            }
+        }
+    }
+};
+
+template <typename... Args>
+static void PerfPrint(std::string &out, const char *format, Args... args)
+{
+    const int size = std::snprintf(nullptr, 0, format, args...);
+    if (size <= 0)
+        return;
+    const size_t at = out.size();
+    out.resize(at + size_t(size) + 1u);
+    std::snprintf(out.data() + at, size_t(size) + 1u, format, args...);
+    out.resize(at + size_t(size));
+}
+
 static void PerfWriteRow(double seconds, uint64_t tick, double presentFps, double gameFps, const char *rendererTag)
 {
     static const bool s_enabled = []() { const char *v = std::getenv("PS2X_PERF"); return !(v && v[0] == '0'); }();
     if (!s_enabled)
         return;
     PerfRecorder &p = s_perf;
+    std::string row;
     if (!p.opened)
     {
         p.opened = true;
@@ -756,10 +815,10 @@ static void PerfWriteRow(double seconds, uint64_t tick, double presentFps, doubl
         char stamp[32];
         std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", std::localtime(&t));
         const std::string path = std::string("captures/perf_") + stamp + ".csv";
-        p.file = std::fopen(path.c_str(), "w");
-        if (p.file)
+        p.file = true;
+        PerfWriter::instance().path = path;
         {
-            std::fprintf(p.file,
+            PerfPrint(row,
                          "time_s,stage,renderer,present_fps,game_fps,swap_fps,vsync_per_s,f_p50_ms,f_p95_ms,f_max_ms,v1,v2,v3,v4p,slow25,slow50,"
                          "repeats,ee_wait_ms,other_wait_ms,vif1_idle_ms,iop_ms,aud_calls,aud_under,aud_drop,aud_buf_ms,"
                          "w1_addr,w1_ms,w1_n,w2_addr,w2_ms,w2_n,w3_addr,w3_ms,w3_n,blocked,system\n");
@@ -799,7 +858,7 @@ static void PerfWriteRow(double seconds, uint64_t tick, double presentFps, doubl
     s_lastSwaps = swapsNow;
     std::string system = ps2x::sysstats::summary();
     std::replace(system.begin(), system.end(), ',', ';');
-    std::fprintf(p.file, "%.1f,%d,%s,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%u,%u,%u,%u,%u,%u,%u,%.0f,%.0f,%.0f,%.0f,%llu,%llu,%llu,%.0f",
+    PerfPrint(row, "%.1f,%d,%s,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%u,%u,%u,%u,%u,%u,%u,%.0f,%.0f,%.0f,%.0f,%llu,%llu,%llu,%.0f",
                  RunSeconds(),
                  g_ps2StageDetected.load(std::memory_order_relaxed) ? 1 : 0, rendererTag, presentFps, gameFps, swapFps, vsyncPerSec, pct(0.5),
                  pct(0.95), p.gaps.empty() ? 0.0 : static_cast<double>(p.gaps.back()), p.bins[0], p.bins[1], p.bins[2], p.bins[3],
@@ -819,15 +878,15 @@ static void PerfWriteRow(double seconds, uint64_t tick, double presentFps, doubl
     for (size_t i = 0; i < 3u; ++i)
     {
         if (i < waits.size())
-            std::fprintf(p.file, ",%08X,%.0f,%llu", waits[i].address, waits[i].ns / 1e6 / seconds,
+            PerfPrint(row, ",%08X,%.0f,%llu", waits[i].address, waits[i].ns / 1e6 / seconds,
                          static_cast<unsigned long long>(waits[i].count));
         else
-            std::fprintf(p.file, ",,,");
+            PerfPrint(row, ",,,");
     }
     // What the guest's threads waited for this second (frequent waits only), see ps2x_takeGuestBlockStats in EeScheduler.cpp.
     const std::string blocked = ps2x_takeGuestBlockStats(seconds, static_cast<uint64_t>(10.0 * seconds));
-    std::fprintf(p.file, ",%s,%s\n", blocked.c_str(), system.c_str());
-    std::fflush(p.file);
+    PerfPrint(row, ",%s,%s\n", blocked.c_str(), system.c_str());
+    PerfWriter::instance().add(std::move(row));
     s_lastEe = ee;
     s_lastOther = other;
     s_lastIdle = idle;
@@ -853,6 +912,10 @@ extern std::atomic<uint64_t> g_ps2FirstVblankNs, g_ps2FirstVblankSleepNs;
 extern std::atomic<uint64_t> g_ps2IopNs;
 extern std::atomic<uint64_t> g_ps2Vif1OtherWaitNs;
 
+// The game's idle thread spinning until the next vblank (dothack_overlays.cpp hookWakeupThread): not work, though the
+// processor is busy. [real-work] = what a frame really needs of its 16.7 ms.
+std::atomic<uint64_t> g_ps2GuestIdleNs{0};
+std::atomic<int64_t> g_ps2GuestIdleAt{0}; // steady clock, last time round that loop
 std::atomic<uint64_t> g_ps2SwapCount{0}; // the game's own buffer swaps (sceGsSwapDBuff / Dc), exact
 
 void ps2xFrameTimelineSwap(PS2Runtime *runtime)
@@ -935,6 +998,11 @@ void ps2xFrameTimelineSwap(PS2Runtime *runtime)
         earlyWork = std::max(ms(firstVblank - s_last.t) - earlySleep, 0.0);
     }
     const bool slow = gap > 25.0;
+    static uint64_t s_idleAt = 0;
+    static std::vector<float> s_real;
+    const uint64_t idleNow = g_ps2GuestIdleNs.load(std::memory_order_relaxed);
+    s_real.push_back(static_cast<float>(std::max(work - ms(idleNow - s_idleAt), 0.0)));
+    s_idleAt = idleNow;
     (slow ? s_slow : s_fast).add(gap, work, game, iop, eeWait, vif1Busy, winWait, earlyWork, earlySleep);
     if (slow && s_detail)
         std::fprintf(stderr,
@@ -961,6 +1029,16 @@ void ps2xFrameTimelineSwap(PS2Runtime *runtime)
                      ms(g_ps2VblankLateMaxNs.exchange(0, std::memory_order_relaxed)),
                      static_cast<unsigned long long>(produced - s_producedAt), static_cast<unsigned long long>(dropped - s_droppedAt),
                      static_cast<unsigned long long>(waiting), s_fast.line().c_str(), s_slow.line().c_str());
+        if (!s_real.empty())
+        {
+            std::sort(s_real.begin(), s_real.end());
+            const auto q = [](double f) { return s_real[std::min(s_real.size() - 1, static_cast<size_t>(f * s_real.size()))]; };
+            std::fprintf(stderr, "[real-work] game thread ms per frame: p50 %.1f p75 %.1f p95 %.1f max %.1f | over 16.7: %d of %d\n", q(0.5),
+                         q(0.75), q(0.95), s_real.back(),
+                         static_cast<int>(std::count_if(s_real.begin(), s_real.end(), [](float v) { return v > 16.7f; })),
+                         static_cast<int>(s_real.size()));
+            s_real.clear();
+        }
         s_producedAt = produced;
         s_droppedAt = dropped;
         s_fast = Sum{};
@@ -1466,6 +1544,52 @@ static void FindPostfxLight(const uint8_t *pixels, uint32_t width, uint32_t heig
     g_postfxLight[2] += (z - g_postfxLight[2]) * 0.35f;
 }
 
+// LOCAL PATCH: where the window thread's time goes, as the player sees it: [window-split] every 10 s. "pictures" are new
+// game pictures that reached the window; their gaps are what looks smooth or not (the game's own frame rate can be 60
+// while the window shows 3).
+struct WindowSplit
+{
+    using clock = std::chrono::steady_clock;
+    struct Part
+    {
+        double sum = 0.0, worst = 0.0;
+        void add(double ms) { sum += ms; worst = std::max(worst, ms); }
+    } take, upload, draw, swap;
+    uint32_t loops = 0;
+    uint64_t pictures = 0; // ever
+    std::vector<float> gaps;
+    clock::time_point lastPicture{}, start = clock::now();
+    static double ms(clock::time_point a, clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
+    void picture()
+    {
+        ++pictures;
+        const auto now = clock::now();
+        if (lastPicture != clock::time_point{})
+            gaps.push_back(static_cast<float>(ms(lastPicture, now)));
+        lastPicture = now;
+    }
+    void loop()
+    {
+        ++loops;
+        const double seconds = ms(start, clock::now()) / 1000.0;
+        if (seconds < 10.0)
+            return;
+        std::sort(gaps.begin(), gaps.end());
+        const auto at = [this](double q) { return gaps.empty() ? 0.0f : gaps[std::min(gaps.size() - 1, size_t(q * gaps.size()))]; };
+        const auto over = std::count_if(gaps.begin(), gaps.end(), [](float g) { return g > 25.0f; });
+        std::fprintf(stderr, "[window-split] %.1f pictures/s (gap ms p50 %.1f p95 %.1f p99 %.1f max %.1f, %d over 25) | %.1f loops/s | "
+                             "ms avg/max: take %.2f/%.1f upload %.2f/%.1f draw %.2f/%.1f swap %.2f/%.1f\n",
+                     gaps.size() / seconds, at(0.5), at(0.95), at(0.99), gaps.empty() ? 0.0f : gaps.back(), int(over), loops / seconds,
+                     take.sum / loops, take.worst, upload.sum / loops, upload.worst, draw.sum / loops, draw.worst, swap.sum / loops, swap.worst);
+        const auto keep = lastPicture;
+        const uint64_t keepPictures = pictures;
+        *this = WindowSplit{};
+        lastPicture = keep;
+        pictures = keepPictures;
+    }
+};
+static WindowSplit s_windowSplit;
+
 static void UploadVulkanFrame(Texture2D &tex, uint64_t currentTick, uint32_t &outWidth, uint32_t &outHeight)
 {
     static std::vector<uint8_t> s_frame;
@@ -1495,7 +1619,11 @@ static void UploadVulkanFrame(Texture2D &tex, uint64_t currentTick, uint32_t &ou
         ps2x::pgs::frameStats(produced, dropped, waiting);
         mayTakeNew = waiting >= 2u;
     }
-    if (mayTakeNew && ps2x::pgs::takeFrame(s_frame, width, height, field) && width != 0u && height != 0u)
+    const auto takeStart = WindowSplit::clock::now();
+    const bool taken = mayTakeNew && ps2x::pgs::takeFrame(s_frame, width, height, field) && width != 0u && height != 0u;
+    const auto takeEnd = WindowSplit::clock::now();
+    s_windowSplit.take.add(WindowSplit::ms(takeStart, takeEnd));
+    if (taken)
     {
         s_lastNewTick = currentTick;
         const uint8_t *pixels = s_frame.data();
@@ -1519,6 +1647,8 @@ static void UploadVulkanFrame(Texture2D &tex, uint64_t currentTick, uint32_t &ou
         s_width = width;
         s_height = height;
         DumpPresentedFrame(currentTick, pixels, width, height, width * 4u, 0u);
+        s_windowSplit.picture();
+        s_windowSplit.upload.add(WindowSplit::ms(takeEnd, WindowSplit::clock::now()));
     }
     outWidth = s_width != 0u ? s_width : FB_WIDTH;
     outHeight = s_height != 0u ? s_height : DEFAULT_DISPLAY_HEIGHT;
@@ -1537,6 +1667,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     static std::vector<uint8_t> s_scratch;
     static std::vector<uint8_t> s_uploadBuffer(DEFAULT_FB_SIZE, 0u);
 
+    if (ps2x::pgs::replaying()) // PS2X_GS_REPLAY: no game behind the pictures
+        return UploadVulkanFrame(tex, ps2x::pgs::replayTick(), outWidth, outHeight);
     const uint64_t currentTick = rt->eeScheduler().currentVSyncTick();
     const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
     // LOCAL PATCH: PCSX2 renderer while the game flips its display buffer: the VIF1 thread announces each finished frame to
@@ -2879,6 +3011,10 @@ namespace
             for (int r = 1; r <= 3; ++r)
                 base->vu0_vf[r] = _mm_set_ps(value(1.0f), value(2.0f), value(2.0f), value(2.0f));
             base->vu0_vf[4] = _mm_set_ps(value(pos), value(pos), value(pos), value(pos));
+            const uint64_t tiny = rnd() & 7u; // lanes as small as the game's shadow matrix has: products underflow
+            if (tiny < 3u)
+                for (int r = 1; r <= (tiny == 2u ? 4 : 3); ++r)
+                    base->vu0_vf[r] = _mm_mul_ps(base->vu0_vf[r], _mm_set_ps(1e-36f, tiny ? 1e-37f : 1.0f, 1.0f, tiny ? 2e-38f : 1.0f));
             for (int r = 13; r <= 16; ++r)
                 base->vu0_vf[r] = _mm_set_ps(value(pos), value(2.0f), value(2.0f), value(2.0f));
             if (rnd() & 1u)
@@ -4046,8 +4182,11 @@ uniform int debugView; // PS2X_POSTFX_SHOW: 1 depth, 2 occlusion, 3 blur amount,
 uniform sampler2D texture3; // HUD mask: cells of 4 x 4 frame pixels, r = 1 where the HUD was drawn
 uniform vec2 maskScale;     // picture uv (0..1) -> mask uv
 uniform int maskValid;
+uniform int flatPicture; // ps2x::hud::flatPicture(): no 3D scene, all of the picture is interface
 float hudAt(vec2 uv)
 {
+    if (flatPicture == 1)
+        return 1.0;
     if (maskValid == 0)
         return 0.0;
     return texture(texture3, uv / pictureUv * maskScale).r;
@@ -4281,7 +4420,8 @@ void main()
         uv = (n * 0.5 + 0.5) * pictureUv;
         shade *= clamp(1.0 - 0.25 * dot(n * n, n * n), 0.0, 1.0);
     }
-    vec3 color = fxaa == 1 ? antialiased(uv) : texture(texture0, uv).rgb;
+    // (not on the HUD: FXAA mottled the HD letters)
+    vec3 color = fxaa == 1 && hudAt(uv) < 0.5 ? antialiased(uv) : texture(texture0, uv).rgb;
     if (debugView > 0)
     {
         float d = aoValid == 1 ? depthAt(uv) : -1.0;
@@ -4565,6 +4705,13 @@ void main()
                 SetShaderValue(shader, uniformPictureUv, corner, SHADER_UNIFORM_VEC2);
                 SetShaderValue(shader, uniformMode, &shaderMode, SHADER_UNIFORM_INT);
                 SetShaderValue(shader, uniformFxaa, &fxaa, SHADER_UNIFORM_INT);
+                {
+                    static int s_uniformFlat = -2;
+                    if (s_uniformFlat == -2)
+                        s_uniformFlat = GetShaderLocation(shader, "flatPicture");
+                    const int flat = ps2x::hud::flatPicture() ? 1 : 0;
+                    SetShaderValue(shader, s_uniformFlat, &flat, SHADER_UNIFORM_INT);
+                }
                 // One window pixel in texture coordinates (the picture is usually drawn smaller or larger than its texels).
                 const float step[2] = {dst.width > 0.0f ? src.width / dst.width / size[0] : 1.0f / size[0],
                                        dst.height > 0.0f ? src.height / dst.height / size[1] : 1.0f / size[1]};
@@ -4851,8 +4998,13 @@ void PS2Runtime::run()
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         try
         {
-            m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
-            m_eeScheduler->run();
+            if (ps2x::pgs::replaying())
+                ps2x::pgs::replayRun([this]() { return isStopRequested(); });
+            else
+            {
+                m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
+                m_eeScheduler->run();
+            }
             uint32_t pc = m_debugPc.load(std::memory_order_relaxed);
             RUNTIME_LOG("Game thread returned. PC=0x" << std::hex << pc
                       << " RA=0x" << static_cast<uint32_t>(_mm_extract_epi32(m_cpuContext.r[31], 0)) << std::dec << std::endl);
@@ -4987,6 +5139,28 @@ void PS2Runtime::run()
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
         UploadFrame(frameTex, this, presentWidth, presentHeight);
 
+        // LOCAL PATCH: Vulkan renderer: the window is drawn when a new picture came (or every 16 ms for the menu, the
+        // statistics and a resize). It used to redraw the same picture up to 480 times a second, every post effect
+        // included, and took that GPU time from the game.
+        static uint64_t s_drawnPictures = ~0ull;
+        static auto s_drawnAt = WindowSplit::clock::now();
+        const auto drawStart = WindowSplit::clock::now();
+        const bool redraw = !ps2x::pgs::active() || s_windowSplit.pictures != s_drawnPictures || IsWindowResized() ||
+                            WindowSplit::ms(s_drawnAt, drawStart) >= 33.0 || ps2x::settings::inputBlocked() ||
+                            IsKeyPressed(KEY_F1) || IsKeyPressed(KEY_F2) || // read while drawing (advanced menu, debug panel)
+                            (ps2x::ingame::isOpen() && WindowSplit::ms(s_drawnAt, drawStart) >= 16.0);
+        if (!redraw)
+        {
+            const auto waitStart = WindowSplit::clock::now();
+            ps2x::pgs::waitFrame(2.0);
+            if (WindowSplit::ms(waitStart, WindowSplit::clock::now()) < 0.3) // one is ready but paced for the next vblank
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            PollInputEvents(); // EndDrawing does it otherwise
+        }
+        else
+        {
+        s_drawnPictures = s_windowSplit.pictures;
+        s_drawnAt = drawStart;
         presentation.apply(frameTex);
         BeginDrawing();
         ClearBackground(BLACK);
@@ -5117,7 +5291,12 @@ void PS2Runtime::run()
                 }
             }
         }
+        const auto swapStart = WindowSplit::clock::now();
+        s_windowSplit.draw.add(WindowSplit::ms(drawStart, swapStart));
         EndDrawing();
+        s_windowSplit.swap.add(WindowSplit::ms(swapStart, WindowSplit::clock::now()));
+        s_windowSplit.loop();
+        } // redraw
         ps2_stubs::padSampleHostInput(); // LOCAL PATCH: quick taps between the game's pad reads
         PollMarkHotkey(m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0u);
         // LOCAL PATCH: Alt+Enter or F11 switches between the chosen full-screen mode (fullscreen / borderless) and a normal,
