@@ -1553,10 +1553,12 @@ struct WindowSplit
     struct Part
     {
         double sum = 0.0, worst = 0.0;
-        void add(double ms) { sum += ms; worst = std::max(worst, ms); }
+        double since = 0.0; // the worst one since the last picture (PS2X_GAP_LOG)
+        void add(double ms) { sum += ms; worst = std::max(worst, ms); since = std::max(since, ms); }
     } take, upload, draw, swap;
     uint32_t loops = 0;
     uint64_t pictures = 0; // ever
+    bool photo = false;    // PS2X_LIVE saved the window since the last picture
     std::vector<float> gaps;
     clock::time_point lastPicture{}, start = clock::now();
     static double ms(clock::time_point a, clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
@@ -1566,6 +1568,15 @@ struct WindowSplit
         const auto now = clock::now();
         if (lastPicture != clock::time_point{})
             gaps.push_back(static_cast<float>(ms(lastPicture, now)));
+        // LOCAL DEBUG: PS2X_GAP_LOG=1: one line per gap the player can see (over 25 ms); gs_pgs.cpp logs its own late work
+        // on the same clock.
+        static const bool s_gapLog = std::getenv("PS2X_GAP_LOG") != nullptr;
+        if (s_gapLog && lastPicture != clock::time_point{} && ms(lastPicture, now) > 25.0)
+            std::fprintf(stderr, "[gap-win] at %.0f: %.1f ms without a picture | worst take %.1f upload %.1f draw %.1f swap %.1f%s\n",
+                         std::chrono::duration<double, std::milli>(now.time_since_epoch()).count(), ms(lastPicture, now), take.since,
+                         upload.since, draw.since, swap.since, photo ? " | PHOTO" : "");
+        take.since = upload.since = draw.since = swap.since = 0.0;
+        photo = false;
         lastPicture = now;
     }
     void loop()
@@ -5207,6 +5218,19 @@ void PS2Runtime::run()
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
+        }
+        // LOCAL DEBUG: PS2X_LIVE=<dir> (Kernel/Stubs/Pad.cpp): the window as shown, on request.
+        {
+            static const char *s_live = std::getenv("PS2X_LIVE");
+            static uint32_t s_look = 0u;
+            if (s_live && (++s_look & 7u) == 0u && std::remove((std::string(s_live) + "/shot.req").c_str()) == 0)
+            {
+                s_windowSplit.photo = true;
+                Image shot = LoadImageFromScreen();
+                ExportImage(shot, (std::string(s_live) + "/novo.png").c_str());
+                UnloadImage(shot);
+                std::rename((std::string(s_live) + "/novo.png").c_str(), (std::string(s_live) + "/shot.png").c_str());
+            }
         }
         // LOCAL PATCH: PS2X_WINDOW_SHOT_DIR saves the window as shown (post effects included) at the vsyncs the frame
         // dump uses (PS2X_FRAME_DUMP_FROM / _INTERVAL / _MAX), as win_t<vsync>.png: the frame dumps are taken before the

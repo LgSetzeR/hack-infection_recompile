@@ -577,7 +577,9 @@ namespace
             std::fprintf(stderr, "[hdtext] self=%06x which=%u page=%06x %ux%u psm=%x type=%d hash=%016llx glyphs=%zu '%s'\n", self,
                          which, page, w, h, psm, type, (unsigned long long)key, glyphs.size(), t.c_str());
         }
-        if (psm != 0x14u || w != 128u || h != 128u || page + bytes > PS2_RAM_SIZE)
+        // 128x128, or 128x64 for the short labels of the field (the map's title, the party's speech balloons). One left out
+        // shows the game's letters squeezed into the HD font's narrower spacing.
+        if (psm != 0x14u || w != 128u || (h != 128u && h != 64u) || page + bytes > PS2_RAM_SIZE)
             return;
         if (ParallelGS::hd_has_dynamic(key))
             return;

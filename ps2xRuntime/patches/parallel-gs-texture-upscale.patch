@@ -434,7 +434,7 @@ index 9f05da8..2e9258d 100644
  	void check_pending_transfer();
  	void init_transfer();
 diff --git a/gs/gs_renderer.cpp b/gs/gs_renderer.cpp
-index dbe032d..5ba1062 100644
+index dbe032d..d79ebcf 100644
 --- a/gs/gs_renderer.cpp
 +++ b/gs/gs_renderer.cpp
 @@ -10,13 +10,40 @@
@@ -1619,7 +1619,90 @@ index dbe032d..5ba1062 100644
  	if (enable_timestamps)
  	{
  		end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-@@ -5084,6 +6003,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4131,7 +5050,7 @@ void GSRenderer::sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::I
+                                      const Vulkan::Image *promoted)
+ {
+ 	cmd.image_barrier(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+-	                  0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
++	                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+ 
+ 	Vulkan::RenderPassInfo rp_info;
+ 	rp_info.num_color_attachments = 1;
+@@ -4260,6 +5179,37 @@ bool GSRenderer::vsync_can_skip(const PrivRegisterState &priv, const VSyncInfo &
+ 	return !scanout_is_interlaced(priv, info);
+ }
+ 
++// LOCAL PATCH (ps2recomp): see ScanoutRing.
++Vulkan::ImageHandle GSRenderer::acquire_scanout_image(Vulkan::CommandBuffer &cmd, ScanoutRing &ring,
++                                                      const Vulkan::ImageCreateInfo &info)
++{
++	if (ring.extent.width != info.width || ring.extent.height != info.height ||
++	    ring.format != info.format || ring.usage != info.usage)
++	{
++		for (auto &image : ring.images)
++			image.reset();
++		ring.extent = { info.width, info.height };
++		ring.format = info.format;
++		ring.usage = info.usage;
++	}
++
++	auto &image = ring.images[ring.next];
++	ring.next = (ring.next + 1) % ScanoutRing::Count;
++
++	if (!image)
++	{
++		image = device->create_image(info);
++	}
++	else
++	{
++		// Its last use was Count VSyncs ago; the render to it still has to come after that.
++		cmd.barrier(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
++		            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
++		            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
++	}
++	return image;
++}
++
+ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &info,
+                                 uint32_t sampling_rate_x_log2, uint32_t sampling_rate_y_log2,
+                                 const Vulkan::Image *promoted1, const Vulkan::Image *promoted2)
+@@ -4648,7 +5598,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 				image_info.width *= 2;
+ 				image_info.height *= 2;
+ 			}
+-			circuit1 = device->create_image(image_info);
++			circuit1 = acquire_scanout_image(cmd, scanout_rings[0], image_info);
+ 			sample_crtc_circuit(cmd, *circuit1, priv.dispfb1, rect, super_samples, promoted1);
+ 			device->set_name(*circuit1, "Circuit1");
+ 		}
+@@ -4706,7 +5656,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 				image_info.width *= 2;
+ 				image_info.height *= 2;
+ 			}
+-			circuit2 = device->create_image(image_info);
++			circuit2 = acquire_scanout_image(cmd, scanout_rings[1], image_info);
+ 			sample_crtc_circuit(cmd, *circuit2, priv.dispfb2, rect, super_samples, promoted2);
+ 			device->set_name(*circuit2, "Circuit2");
+ 		}
+@@ -4857,7 +5807,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 		image_info.height--;
+ 	}
+ 
+-	auto merged = device->create_image(image_info);
++	auto merged = acquire_scanout_image(cmd, scanout_rings[2], image_info);
+ 
+ 	device->set_name(*merged, "Merged field");
+ 
+@@ -4878,7 +5828,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 	}
+ 
+ 	cmd.image_barrier(*merged, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+-	                  0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++	                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+ 	                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT);
+ 
+ 	// Execution barrier so that we don't render to VRAM before we're done sampling.
+@@ -5084,6 +6034,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  			// Is the write-back filtered at all? Probably not, but whatever.
  			cmd.set_texture(0, 1, *view, Vulkan::StockSampler::NearestClamp);
  			cmd.checkpoint("ext-feedback");
@@ -1628,7 +1711,7 @@ index dbe032d..5ba1062 100644
  			cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
  			            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 diff --git a/gs/gs_renderer.hpp b/gs/gs_renderer.hpp
-index d9acc50..96990bb 100644
+index d9acc50..eb42c0d 100644
 --- a/gs/gs_renderer.hpp
 +++ b/gs/gs_renderer.hpp
 @@ -5,6 +5,7 @@
@@ -1692,7 +1775,7 @@ index d9acc50..96990bb 100644
  		Scratch scratch;
  		struct
  		{
-@@ -531,6 +553,50 @@ private:
+@@ -531,8 +553,66 @@ private:
  	FlushStats stats = {}, total_stats = {};
  	void check_flush_stats();
  	bool enable_timestamps = false;
@@ -1742,7 +1825,23 @@ index d9acc50..96990bb 100644
 +	std::unordered_map<uint64_t, std::list<uint64_t>::iterator> hd_dynamic_lru_pos;
  
  	Vulkan::ImageHandle vsync_last_fields[4];
++
++	// LOCAL PATCH (ps2recomp): the CRTC images are reused in turn instead of created for every VSync. They are whole
++	// screens with their own device allocation, and a driver that trimmed its freed memory took 15-20 ms for each new
++	// one: a visible stutter about every 5 seconds.
++	struct ScanoutRing
++	{
++		static constexpr unsigned Count = 6;
++		Vulkan::ImageHandle images[Count];
++		VkExtent2D extent = {};
++		VkFormat format = VK_FORMAT_UNDEFINED;
++		VkImageUsageFlags usage = 0;
++		unsigned next = 0;
++	} scanout_rings[3];
++	Vulkan::ImageHandle acquire_scanout_image(Vulkan::CommandBuffer &cmd, ScanoutRing &ring, const Vulkan::ImageCreateInfo &info);
  	Vulkan::ImageHandle fastmad_deinterlace(Vulkan::CommandBuffer &cmd, const VSyncInfo &vsync);
+ 
+ 	// Slangmosh
 diff --git a/gs/hd_dynamic.hpp b/gs/hd_dynamic.hpp
 new file mode 100644
 index 0000000..a357faf

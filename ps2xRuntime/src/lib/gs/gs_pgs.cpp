@@ -838,10 +838,12 @@ namespace ps2x::pgs
         s.gs.gif_transfer(path, data, sizeBytes & ~15u);
     }
 
+    namespace { uint64_t nowNs(); }
     static void vsyncLocked(State &s, const Priv &priv)
     {
         if (!startLocked(s))
             return;
+        const uint64_t tStart = nowNs();
         s.gs.flush();
         copyPrivilegedLocked(s, &priv);
         static const bool s_ev = std::getenv("PS2X_PGS_EV") != nullptr;
@@ -874,7 +876,9 @@ namespace ps2x::pgs
         // its fields in VSync order, so the picture bobs.
         const bool field = (priv.smode2 & 3u) == 3u;
         info.skip_deinterlace = field;
+        const uint64_t tSync = nowNs(); // (PS2X_GAP_LOG)
         const ScanoutResult result = s.gs.vsync(info);
+        const uint64_t tScan = nowNs();
         static const bool s_trace = std::getenv("PS2X_PGS_TRACE") != nullptr;
         static uint32_t s_swaps = 0;
         if (s_trace && (s_swaps++ % 300u) == 0u)
@@ -913,11 +917,19 @@ namespace ps2x::pgs
                 }
             }
         }
+        const uint64_t tBack = nowNs();
         if (g_ps2PostfxDepthWanted.load(std::memory_order_relaxed))
             readDepthLocked(s, priv);
+        const uint64_t tDepth = nowNs();
         savePipelineCacheLocked(s, false);
+        static const bool s_gapLog = std::getenv("PS2X_GAP_LOG") != nullptr;
+        if (s_gapLog && nowNs() - tStart > 8000000ull)
+            std::fprintf(stderr, "[gap-vsync] flush %.1f scanout %.1f readback %.1f depth %.1f cache %.1f\n", (tSync - tStart) / 1e6,
+                         (tScan - tSync) / 1e6, (tBack - tScan) / 1e6, (tDepth - tBack) / 1e6, (nowNs() - tDepth) / 1e6);
         // LOCAL DEBUG: PS2X_PGS_GPU_TIMES=1: GPU time per kind of work, and how much was drawn, every 300 vsyncs.
+        // A number above 1 is the count of vsyncs per line instead of 300.
         static const bool s_gpuTimes = std::getenv("PS2X_PGS_GPU_TIMES") != nullptr;
+        static const uint32_t s_gpuEvery = []() { const char *v = std::getenv("PS2X_PGS_GPU_TIMES"); const int n = v ? std::atoi(v) : 0; return n > 1 ? uint32_t(n) : 300u; }();
         if (s_gpuTimes)
         {
             static uint32_t s_n = 0;
@@ -933,7 +945,7 @@ namespace ps2x::pgs
             s_prims += stats.num_primitives;
             s_passes += stats.num_render_passes;
             s_copies += stats.num_copies;
-            if (++s_n % 300u == 0u)
+            if (++s_n % s_gpuEvery == 0u)
             {
                 static const char *kNames[] = {"host sync", "vram copy", "palette", "texture upload", "triangle setup", "binning",
                                                "shading", "readback", "vsync"};
@@ -941,11 +953,11 @@ namespace ps2x::pgs
                 for (int i = 0; i < int(TimestampType::Count); ++i)
                 {
                     const double t = s.gs.get_accumulated_timestamps(TimestampType(i));
-                    std::fprintf(stderr, " %s %.2f", kNames[i], (t - s_last[i]) * 1000.0 / 300.0);
+                    std::fprintf(stderr, " %s %.2f", kNames[i], (t - s_last[i]) * 1000.0 / s_gpuEvery);
                     s_last[i] = t;
                 }
-                std::fprintf(stderr, " | per vsync: %llu primitives, %llu passes, %llu copies\n", (unsigned long long)(s_prims / 300),
-                             (unsigned long long)(s_passes / 300), (unsigned long long)(s_copies / 300));
+                std::fprintf(stderr, " | per vsync: %llu primitives, %llu passes, %llu copies\n", (unsigned long long)(s_prims / s_gpuEvery),
+                             (unsigned long long)(s_passes / s_gpuEvery), (unsigned long long)(s_copies / s_gpuEvery));
                 s_prims = s_passes = s_copies = 0;
             }
         }
@@ -1019,6 +1031,12 @@ namespace ps2x::pgs
             static FILE *s_file = nullptr;
             if (!s_left)
                 return;
+            // With PS2X_LIVE=<dir> the recording runs while <dir>/rec exists (looked at every 16 vsyncs).
+            static const std::string s_live = []() { const char *v = std::getenv("PS2X_LIVE"); return v ? std::string(v) + "/rec" : std::string(); }();
+            static uint32_t s_look = 0u;
+            static bool s_liveOn = false;
+            if (after && !s_live.empty() && (++s_look & 15u) == 0u)
+                s_liveOn = std::filesystem::exists(s_live);
             if (!after)
             {
                 if (s_file)
@@ -1032,7 +1050,7 @@ namespace ps2x::pgs
             {
                 Priv priv;
                 std::memcpy(&priv, payload, sizeof(priv));
-                if (priv.vsyncTick < s_from)
+                if (s_live.empty() ? priv.vsyncTick < s_from : !s_liveOn)
                     return;
                 s_file = std::fopen(s_path, "wb");
                 if (!s_file)
@@ -1047,8 +1065,9 @@ namespace ps2x::pgs
                 std::fwrite(s.gs.map_vram_read(0, kVramBytes), 1, kVramBytes, s_file);
                 return;
             }
-            if (--s_left == 0)
+            if (--s_left == 0 || (!s_live.empty() && !s_liveOn))
             {
+                s_left = 0;
                 std::fclose(s_file);
                 std::fprintf(stderr, "[gs-record] done: %s\n", s_path);
             }
@@ -1060,6 +1079,9 @@ namespace ps2x::pgs
             GsQueue &q = gsQueue();
             State &s = state();
             std::vector<uint8_t> batch;
+            static const bool s_gapLog = std::getenv("PS2X_GAP_LOG") != nullptr;
+            uint64_t gapVsync = 0;
+            double gapBusy = 0.0, gapWorst = 0.0;
             for (;;)
             {
                 {
@@ -1082,6 +1104,7 @@ namespace ps2x::pgs
                     const uint8_t *payload = batch.data() + off + sizeof(h);
                     off += sizeof(h) + ((h.size + 15u) & ~15u);
                     recordNote(s, h, payload, false);
+                    const uint64_t recStart = s_gapLog ? nowNs() : 0;
                     if (h.kind == RecState)
                     {
                         std::lock_guard<std::mutex> lock(s.mutex);
@@ -1114,6 +1137,25 @@ namespace ps2x::pgs
                         }
                         q.space.notify_all();
                         recordNote(s, h, payload, true);
+                    }
+                    // LOCAL DEBUG: PS2X_GAP_LOG=1: single packets that took long, and late vsyncs (same clock as [gap-win]).
+                    if (s_gapLog)
+                    {
+                        const uint64_t recEnd = nowNs();
+                        const double took = static_cast<double>(recEnd - recStart) / 1e6;
+                        gapBusy += took;
+                        gapWorst = std::max(gapWorst, took);
+                        if (took > 8.0)
+                            std::fprintf(stderr, "[gap-gs] at %.0f: one %s (path %u, %u bytes) took %.1f ms\n", recEnd / 1e6,
+                                         h.kind == RecGif ? "packet" : h.kind == RecVsync ? "vsync" : "state", h.path, h.size, took);
+                        if (h.kind == RecVsync)
+                        {
+                            if (gapVsync && recEnd - gapVsync > 25000000ull)
+                                std::fprintf(stderr, "[gap-gs] at %.0f: vsync %.1f ms after the last one, busy %.1f of them, worst packet %.1f\n",
+                                             recEnd / 1e6, (recEnd - gapVsync) / 1e6, gapBusy, gapWorst);
+                            gapVsync = recEnd;
+                            gapBusy = gapWorst = 0.0;
+                        }
                     }
                 }
                 const uint64_t t1 = nowNs();

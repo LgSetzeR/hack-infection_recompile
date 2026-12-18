@@ -1,3 +1,5 @@
+#include <iterator>
+#include <fstream>
 #include <atomic>
 #include <cmath>
 #include <algorithm>
@@ -146,6 +148,56 @@ namespace ps2_stubs
             int8_t rstickY = 0; // RSUP / RSDOWN
         };
 
+        void parsePadScript(const char *env, std::vector<PadScriptStep> &parsed)
+        {
+            static const std::pair<const char *, uint16_t> kNames[] = {
+                {"UP", kPadBtnUp}, {"DOWN", kPadBtnDown}, {"LEFT", kPadBtnLeft}, {"RIGHT", kPadBtnRight},
+                {"CROSS", kPadBtnCross}, {"CIRCLE", kPadBtnCircle}, {"SQUARE", kPadBtnSquare},
+                {"TRIANGLE", kPadBtnTriangle}, {"START", kPadBtnStart}, {"SELECT", kPadBtnSelect},
+                {"L1", kPadBtnL1}, {"R1", kPadBtnR1}, {"L2", kPadBtnL2}, {"R2", kPadBtnR2},
+                {"L3", kPadBtnL3}, {"R3", kPadBtnR3}};
+            std::string text(env);
+            size_t pos = 0u;
+            while (pos < text.size())
+            {
+                const size_t end = std::min(text.find(';', pos), text.size());
+                const std::string item = text.substr(pos, end - pos);
+                pos = end + 1u;
+                const size_t dash = item.find('-');
+                const size_t colon = item.find(':');
+                if (dash == std::string::npos || colon == std::string::npos || colon < dash)
+                {
+                    continue;
+                }
+                PadScriptStep step{};
+                step.from = std::strtoull(item.substr(0, dash).c_str(), nullptr, 10);
+                step.to = std::strtoull(item.substr(dash + 1u, colon - dash - 1u).c_str(), nullptr, 10);
+                size_t namePos = colon + 1u;
+                while (namePos < item.size())
+                {
+                    const size_t nameEnd = std::min(item.find('+', namePos), item.size());
+                    const std::string name = item.substr(namePos, nameEnd - namePos);
+                    if (name == "LSLEFT") step.stickX = -1;
+                    else if (name == "LSRIGHT") step.stickX = 1;
+                    else if (name == "LSUP") step.stickY = -1;
+                    else if (name == "LSDOWN") step.stickY = 1;
+                    else if (name == "RSLEFT") step.rstickX = -1;
+                    else if (name == "RSRIGHT") step.rstickX = 1;
+                    else if (name == "RSUP") step.rstickY = -1;
+                    else if (name == "RSDOWN") step.rstickY = 1;
+                    for (const auto &[label, mask] : kNames)
+                    {
+                        if (name == label)
+                        {
+                            step.mask = static_cast<uint16_t>(step.mask | mask);
+                        }
+                    }
+                    namePos = nameEnd + 1u;
+                }
+                parsed.push_back(step);
+            }
+        }
+
         const std::vector<PadScriptStep> &padScript()
         {
             static const std::vector<PadScriptStep> steps = []()
@@ -173,60 +225,44 @@ namespace ps2_stubs
                         s_skipScript += std::to_string(t) + "-" + std::to_string(t + 15) + ":START;";
                     env = s_skipScript.c_str();
                 }
-                static const std::pair<const char *, uint16_t> kNames[] = {
-                    {"UP", kPadBtnUp}, {"DOWN", kPadBtnDown}, {"LEFT", kPadBtnLeft}, {"RIGHT", kPadBtnRight},
-                    {"CROSS", kPadBtnCross}, {"CIRCLE", kPadBtnCircle}, {"SQUARE", kPadBtnSquare},
-                    {"TRIANGLE", kPadBtnTriangle}, {"START", kPadBtnStart}, {"SELECT", kPadBtnSelect},
-                    {"L1", kPadBtnL1}, {"R1", kPadBtnR1}, {"L2", kPadBtnL2}, {"R2", kPadBtnR2},
-                    {"L3", kPadBtnL3}, {"R3", kPadBtnR3}};
-                std::string text(env);
-                size_t pos = 0u;
-                while (pos < text.size())
-                {
-                    const size_t end = std::min(text.find(';', pos), text.size());
-                    const std::string item = text.substr(pos, end - pos);
-                    pos = end + 1u;
-                    const size_t dash = item.find('-');
-                    const size_t colon = item.find(':');
-                    if (dash == std::string::npos || colon == std::string::npos || colon < dash)
-                    {
-                        continue;
-                    }
-                    PadScriptStep step{};
-                    step.from = std::strtoull(item.substr(0, dash).c_str(), nullptr, 10);
-                    step.to = std::strtoull(item.substr(dash + 1u, colon - dash - 1u).c_str(), nullptr, 10);
-                    size_t namePos = colon + 1u;
-                    while (namePos < item.size())
-                    {
-                        const size_t nameEnd = std::min(item.find('+', namePos), item.size());
-                        const std::string name = item.substr(namePos, nameEnd - namePos);
-                        if (name == "LSLEFT") step.stickX = -1;
-                        else if (name == "LSRIGHT") step.stickX = 1;
-                        else if (name == "LSUP") step.stickY = -1;
-                        else if (name == "LSDOWN") step.stickY = 1;
-                        else if (name == "RSLEFT") step.rstickX = -1;
-                        else if (name == "RSRIGHT") step.rstickX = 1;
-                        else if (name == "RSUP") step.rstickY = -1;
-                        else if (name == "RSDOWN") step.rstickY = 1;
-                        for (const auto &[label, mask] : kNames)
-                        {
-                            if (name == label)
-                            {
-                                step.mask = static_cast<uint16_t>(step.mask | mask);
-                            }
-                        }
-                        namePos = nameEnd + 1u;
-                    }
-                    parsed.push_back(step);
-                }
+                parsePadScript(env, parsed);
                 return parsed;
             }();
             return steps;
         }
 
+        // LOCAL DEBUG: PS2X_LIVE=<dir>: <dir>/pad.txt holds a script like PS2X_PAD_SCRIPT whose ticks count from when the
+        // file was (re)written, so a test can be steered while it runs. <dir>/shot.req asks the window for shot.png.
+        const std::vector<PadScriptStep> &livePadScript(uint64_t tick, uint64_t &start)
+        {
+            static const char *s_dir = std::getenv("PS2X_LIVE");
+            static std::vector<PadScriptStep> s_steps;
+            static std::string s_text;
+            static uint64_t s_start = 0u, s_nextLook = 0u;
+            if (s_dir && tick >= s_nextLook)
+            {
+                s_nextLook = tick + 6u;
+                std::ifstream file(std::string(s_dir) + "/pad.txt", std::ios::binary);
+                std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+                if (text != s_text)
+                {
+                    s_text = text;
+                    s_steps.clear();
+                    const size_t line = text.find('\n'); // first line: any number, so the same script can be sent again
+                    if (line != std::string::npos)
+                        parsePadScript(text.c_str() + line + 1u, s_steps);
+                    s_start = tick;
+                    std::fprintf(stderr, "[live-pad] tick %llu: %s\n", (unsigned long long)tick, line != std::string::npos ? text.c_str() + line + 1u : "");
+                }
+            }
+            start = s_start;
+            return s_steps;
+        }
+
         void applyPadScript(PadInputState &state, int port, PS2Runtime *runtime)
         {
-            if (port != 0 || !runtime || padScript().empty())
+            static const bool s_live = std::getenv("PS2X_LIVE") != nullptr;
+            if (port != 0 || !runtime || (padScript().empty() && !s_live))
             {
                 return;
             }
@@ -249,8 +285,16 @@ namespace ps2_stubs
                 return;
             // =2 also lets START through in the stage (to skip cutscenes in a scripted test).
             static const bool s_startInStage = []() { const char *v = std::getenv("PS2X_PAD_SCRIPT_IN_STAGE"); return v && v[0] == '2'; }();
-            for (const PadScriptStep &step : padScript())
+            uint64_t liveStart = 0u;
+            const std::vector<PadScriptStep> &live = livePadScript(tick, liveStart);
+            for (size_t i = 0; i < padScript().size() + live.size(); ++i)
             {
+                PadScriptStep step = i < padScript().size() ? padScript()[i] : live[i - padScript().size()];
+                if (i >= padScript().size())
+                {
+                    step.from += liveStart;
+                    step.to += liveStart;
+                }
                 if (tick >= step.from && tick <= step.to)
                 {
                     setButton(state, stageRunning && !s_startInStage ? static_cast<uint16_t>(step.mask & ~kPadBtnStart) : step.mask, true);
@@ -505,10 +549,15 @@ namespace ps2_stubs
             data[1] = portState.analogMode ? (portState.pressureEnabled ? 0x79u : kPadModeDualShock) : kPadModeDigital;
             data[2] = static_cast<uint8_t>(state.buttons & 0xFFu);
             data[3] = static_cast<uint8_t>((state.buttons >> 8) & 0xFFu);
+            // LOCAL PATCH: .hack's SetAnalogStick (0x102390) skips the arctangent when the vertical axis reads exactly 0x80 and
+            // returns angle 0, so a stick held perfectly left or right walks the character towards the camera. A real pad
+            // almost never rests on 0x80 while tilted; a keyboard or a dead zone always does. One step off centre fixes it.
+            const auto tiltedY = [](uint8_t x, uint8_t y) -> uint8_t
+            { return y == kPadAnalogCenter && std::abs(static_cast<int>(x) - kPadAnalogCenter) > 8 ? static_cast<uint8_t>(y - 1u) : y; };
             data[4] = state.rx;
-            data[5] = state.ry;
+            data[5] = tiltedY(state.rx, state.ry);
             data[6] = state.lx;
-            data[7] = state.ly;
+            data[7] = tiltedY(state.lx, state.ly);
             data[8] = pressureValue(state, portState, kPadBtnRight);
             data[9] = pressureValue(state, portState, kPadBtnLeft);
             data[10] = pressureValue(state, portState, kPadBtnUp);
