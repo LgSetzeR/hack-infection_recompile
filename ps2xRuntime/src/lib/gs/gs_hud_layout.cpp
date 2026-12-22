@@ -516,7 +516,7 @@ namespace ps2x::hud
 
     bool active()
     {
-        return g_layout != Layout::Off;
+        return g_layout != Layout::Off || (g_factor > 0.0f && g_factor < 1.0f);
     }
 
     void noteCentredScreen(uint64_t tick)
@@ -604,10 +604,54 @@ namespace ps2x::hud
         return !g_sceneShown.load(std::memory_order_relaxed);
     }
 
+    // A flat plane facing the camera that fills the 4:3 picture exactly (the mist over the opening's scene, a tint over a
+    // cutscene) is part of the 3D scene, so the wider camera left it short of the sides, with a seam on each: widened to
+    // fill the picture again. Such planes come alone in a small packet.
+    constexpr uint32_t kPlanePacket = 1200u;
+    const uint8_t *widenPlanes(const uint8_t *data, uint32_t sizeBytes, const GsState &state, std::vector<uint8_t> &scratch)
+    {
+        thread_local std::vector<Vertex> vertices;
+        thread_local std::vector<Run> runs;
+        thread_local std::vector<ScissorWrite> scissors;
+        vertices.clear();
+        runs.clear();
+        scissors.clear();
+        Walker walker{state, vertices, runs, scissors};
+        walker.walk(data, sizeBytes);
+        bool copied = false;
+        for (const Run &run : runs)
+        {
+            const int32_t w16 = static_cast<int32_t>(run.width) * 16, slack = 4 * 16;
+            const int32_t h16 = (static_cast<int32_t>(run.scissor[3]) + 1) * 16;
+            if (run.count < 4u || w16 == 0 || run.scissor[2] != 0 || h16 < 400 * 16 || run.z1 - run.z0 > 0x100u + (run.z1 >> 10) ||
+                run.y0 > slack || run.y1 < h16 - slack || (run.x0 <= slack && run.x1 >= w16 - slack))
+                continue;
+            const auto widened = [&](int32_t x) { return w16 * 0.5f + (static_cast<float>(x) - w16 * 0.5f) / g_factor; };
+            if (widened(run.x0) > slack || widened(run.x1) < w16 - slack)
+                continue;
+            if (!copied)
+            {
+                scratch.assign(data, data + sizeBytes);
+                copied = true;
+            }
+            for (uint32_t i = 0; i < run.count; ++i)
+            {
+                const Vertex &v = vertices[run.first + i];
+                const float x = widened(static_cast<int32_t>(v.x) - static_cast<int32_t>(v.ofx)) + static_cast<float>(v.ofx);
+                const uint16_t nx = static_cast<uint16_t>(std::clamp(std::round(x), 0.0f, 65535.0f));
+                std::memcpy(scratch.data() + v.offset, &nx, 2);
+            }
+        }
+        return copied ? scratch.data() : data;
+    }
+
     const uint8_t *apply(uint8_t path, const uint8_t *data, uint32_t sizeBytes, const GsState &state,
                          std::vector<uint8_t> &scratch)
     {
-        if (g_layout == Layout::Off || path > 7u)
+        const bool plane = path == 1u && sizeBytes <= kPlanePacket && g_factor > 0.0f && g_factor < 1.0f;
+        if (g_layout == Layout::Off)
+            return plane ? widenPlanes(data, sizeBytes, state, scratch) : data;
+        if (path > 7u)
             return data;
         const bool screen2d = g_forceNarrowFlag.load(std::memory_order_relaxed) && g_screen2d != Screen2D::Pillarbox &&
                               !movieRecent(state.tick);
@@ -655,7 +699,7 @@ namespace ps2x::hud
             traced = traced || (state.tick >= window.first && state.tick < window.second);
         const bool layoutPath = screen2d || ((g_rule.pathMask >> path) & 1u);
         if (!layoutPath && !traced)
-            return data;
+            return plane ? widenPlanes(data, sizeBytes, state, scratch) : data;
         thread_local std::vector<Vertex> vertices;
         thread_local std::vector<Run> runs;
         thread_local std::vector<ScissorWrite> scissors;

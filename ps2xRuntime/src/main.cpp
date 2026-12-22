@@ -168,6 +168,9 @@ namespace
                                        std::cerr << "[terminate] non-std exception" << std::endl;
                                    }
                                }
+#if defined(_WIN32)
+                               ps2x::sysstats::crashNow(); // LOCAL PATCH: the call stack and a minidump, like any other crash
+#endif
                                std::abort(); });
     }
 
@@ -219,6 +222,8 @@ namespace ps2x::pcsx2gs
     int replayMain();
 }
 #endif
+
+extern std::atomic<int> g_ps2ExitCode; // ps2_runtime.cpp: 2 when the game stopped because of an error (the launcher tells)
 
 int main(int argc, char *argv[])
 {
@@ -284,6 +289,9 @@ int main(int argc, char *argv[])
             windowTitle += elfName;
         }
 
+        // settings.ini next to the ELF, before anything reads the PS2X_* variables it sets.
+        ps2x::settings::load(pathObj);
+
         // LOCAL PATCH: branded window title for this port.
         {
             const char *kind = std::getenv("PS2X_RENDERER");
@@ -291,9 +299,6 @@ int main(int argc, char *argv[])
                           (kind && std::strcmp(kind, "pcsx2") == 0 ? "PCSX2 GS" : kind && std::strcmp(kind, "vulkan") == 0 ? "paraLLEl-GS Vulkan" : "CPU renderer") +
                           "]";
         }
-
-        // settings.ini next to the ELF, before anything reads the PS2X_* variables it sets.
-        ps2x::settings::load(pathObj);
 
         PS2Runtime runtime;
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
@@ -379,9 +384,9 @@ int main(int argc, char *argv[])
 #if defined(_WIN32)
         // LOCAL PATCH: leave without running the DLLs' exit code. The graphics DLL's cleanup (the renderer's and the texture
         // cache's destructors) crashed at every exit and wrote a crash dump. Everything is saved and flushed by now.
-        TerminateProcess(GetCurrentProcess(), 0);
+        TerminateProcess(GetCurrentProcess(), static_cast<unsigned int>(g_ps2ExitCode.load()));
 #endif
-        std::_Exit(0);
+        std::_Exit(g_ps2ExitCode.load());
     }
     catch (const std::exception &e)
     {

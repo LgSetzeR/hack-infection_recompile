@@ -19,6 +19,8 @@ namespace launcher
 
     // The page's starting values as a JavaScript object literal body: schema:[...],values:{"section.key":"value",...}
     // (no braces around it, so callers add their own fields).
+    // The values alone, {"section.key":"value",...}.
+    std::string valuesJson(const SettingGet &get);
     std::string pageValues(const SettingGet &get);
 
     // The page's "section.key=value" lines into the settings; keys that are not settings are ignored.

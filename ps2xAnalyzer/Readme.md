@@ -82,4 +82,4 @@ The tool creates a TOML file with the following sections:
 * Heuristics may not catch all special cases in highly optimized code.
 * Self-modifying code is flagged but requires manual review.
 
-For more details on the recompilation process, see the [Main README](../README.md).
+For more details on the recompilation process, see the [Main README](../README_PS2RECOMP.md).

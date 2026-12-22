@@ -1,5 +1,5 @@
 diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
-index ea00016..f53c3bb 100644
+index ea00016..523ab13 100644
 --- a/gs/gs_interface.cpp
 +++ b/gs/gs_interface.cpp
 @@ -5,10 +5,14 @@
@@ -32,7 +32,16 @@ index ea00016..f53c3bb 100644
  	PageRectCLUT page = {};
  	uint32_t palette_width, palette_height;
  
-@@ -1702,11 +1714,53 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1618,6 +1630,8 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 	// live as long as we can maintain the render pass.
+ 	hasher.u64(desc.palette_bank);
+ 	hasher.u32(desc.samples);
++	if (hd_draw_sheet) // LOCAL PATCH (ps2recomp)
++		hasher.u64(hd_draw_sheet);
+ 	auto *cached_index = render_pass.texture_map.find(hasher.get());
+ 
+ 	// For explicit feedback, we have to be super careful, and we skip these checks.
+@@ -1702,11 +1716,58 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  		}
  
  		auto image = tracker.find_cached_texture(hasher.get());
@@ -55,6 +64,11 @@ index ea00016..f53c3bb 100644
 -			image = renderer.create_cached_texture(desc);
 +			desc.hd_key = hd_texture_key(desc); // LOCAL PATCH (ps2recomp): HD texture replacement
 +			desc.hd_upload = hd_texture_upload(desc);
++			if (hd_draw_sheet) // the sheet underneath a page of text (drawing_kick_append)
++			{
++				desc.hd_key = hd_draw_sheet;
++				desc.hd_upload = 0;
++			}
 +			// LOCAL PATCH (ps2recomp): content key for the filtered copy (GSRenderer::upscale_cache). Only when one upload
 +			// holds all of the texture (hd_upload) and, for a palette texture, its palette came from an upload too.
 +			desc.upscale_key = 0;
@@ -87,7 +101,7 @@ index ea00016..f53c3bb 100644
  
  			// Long-term references can persist across render passes, and intended for normal resource textures.
  			// They will generally be invalidated when it's overwritten by a copy or FB write.
-@@ -1761,14 +1815,20 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1761,14 +1822,20 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  
  		TextureInfo info = {};
  		info.view = &image->get_view();
@@ -111,7 +125,7 @@ index ea00016..f53c3bb 100644
  		}
  		else if (uint32_t(desc.clamp.desc.WMS) == CLAMPBits::REGION_CLAMP)
  		{
-@@ -1779,7 +1839,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1779,7 +1846,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  		if (uint32_t(desc.clamp.desc.WMT) == CLAMPBits::CLAMP)
  		{
  			info.info.region.y = 0.0f;
@@ -120,7 +134,7 @@ index ea00016..f53c3bb 100644
  		}
  		else if (uint32_t(desc.clamp.desc.WMT) == CLAMPBits::REGION_CLAMP)
  		{
-@@ -1792,6 +1852,9 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1792,6 +1859,9 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  
  		info.info.arrayed = int(desc.samples > 1);
  		info.info.flags = long_term_cache_texture ? TEX_INFO_LONG_TERM_REFERENCE : 0;
@@ -130,7 +144,40 @@ index ea00016..f53c3bb 100644
  		if (info.info.arrayed)
  			render_pass.tex_infos_has_super_samples = true;
  
-@@ -2680,6 +2743,31 @@ void GSInterface::drawing_kick_append()
+@@ -2623,6 +2693,32 @@ void GSInterface::drawing_kick_append()
+ 	else if (render_pass.is_potential_feedback || (render_pass.is_potential_channel_shuffle && quad))
+ 		compute_uv_bb<quad, num_vertices, false>(attr, ctx, prim.desc, uv_bb, nullptr, nullptr);
+ 
++	// LOCAL PATCH (ps2recomp): the sheet underneath a page of text, when this draw reads the part the page left alone
++	// (HdUnder). The choice is part of the texture's identity, so a draw from the page itself never gets the sheet.
++	uint64_t sheet_key = 0;
++	if (quad && prim.desc.TME && !hd_under.empty())
++	{
++		auto sheet = hd_under.find(uint32_t(ctx.tex0.desc.TBP0));
++		if (sheet != hd_under.end())
++		{
++			const uint32_t psm = uint32_t(ctx.tex0.desc.PSM);
++			const uint32_t texels = sheet->second.covered * PGS_BLOCK_ALIGNMENT_BYTES * 8 / get_bits_per_pixel(psm);
++			// One 8 KiB page is 128 texels wide in these formats; the page of text covers a square of that width.
++			const int side = psm == PSMT4 || psm == PSMT8 ? 128 : 64;
++			ivec4 read = {};
++			compute_uv_bb<quad, num_vertices, false>(attr, ctx, prim.desc, read, nullptr, nullptr);
++			TextureDescriptor whole = {};
++			whole.tex0 = ctx.tex0;
++			if (texels <= uint32_t(side) * uint32_t(side) && (read.x >= side || read.y >= side))
++				sheet_key = hd_under_key(whole);
++		}
++	}
++	if (sheet_key != hd_draw_sheet)
++	{
++		hd_draw_sheet = sheet_key;
++		mark_texture_state_dirty();
++	}
++
+ 	render_pass.current_primitive_is_channel_shuffle = false;
+ 	if (quad && render_pass.is_potential_channel_shuffle)
+ 	{
+@@ -2680,6 +2776,34 @@ void GSInterface::drawing_kick_append()
  
  	drawing_kick_update_state(feedback_mode, uv_bb, bb);
  
@@ -150,9 +197,12 @@ index ea00016..f53c3bb 100644
 +				compute_uv_bb<quad, num_vertices, false>(attr, ctx, prim.desc, rect, nullptr, nullptr);
 +				static std::unordered_set<std::string> seen;
 +				char line[160];
-+				snprintf(line, sizeof(line), "[uv] %s %d %d %d %d %d %d %u %u", hex, rect.x, rect.y, rect.z, rect.w,
++				TextureDescriptor under = {};
++				under.tex0 = ctx.tex0;
++				snprintf(line, sizeof(line), "[uv] %s %d %d %d %d %d %d %u %u %ux%u p%x under %016llx", hex, rect.x, rect.y, rect.z, rect.w,
 +				         bb.z - bb.x + 1, bb.w - bb.y + 1, unsigned(quad),
-+				         unsigned(ctx.tex1.desc.MMAG));
++				         unsigned(ctx.tex1.desc.MMAG), 1u << uint32_t(ctx.tex0.desc.TW), 1u << uint32_t(ctx.tex0.desc.TH),
++				         unsigned(ctx.tex0.desc.PSM), (unsigned long long)hd_under_key(under));
 +				if (seen.insert(line).second)
 +					fprintf(stderr, "%s\n", line);
 +			}
@@ -162,7 +212,7 @@ index ea00016..f53c3bb 100644
  	auto &fb_instance = render_pass.instances[render_pass.current_instance];
  
  	const auto &prim_state = state_tracker.prim_template;
-@@ -2697,8 +2785,16 @@ void GSInterface::drawing_kick_append()
+@@ -2697,8 +2821,16 @@ void GSInterface::drawing_kick_append()
  	{
  		prim_attr.state |= 1u << STATE_BIT_PARALLELOGRAM;
  		prim_attr.state |= 1u << STATE_BIT_SPRITE;
@@ -181,7 +231,7 @@ index ea00016..f53c3bb 100644
  		prim_attr.state &= ~(1u << STATE_BIT_MULTISAMPLE);
  	}
  	else if (is_line)
-@@ -2815,12 +2911,16 @@ void GSInterface::drawing_kick_append()
+@@ -2815,12 +2947,16 @@ void GSInterface::drawing_kick_append()
  		auto fb_rect = compute_fb_rect();
  		fb_rect.write_mask &= fb_instance.color_write_mask;
  		tracker.mark_fb_write(fb_rect);
@@ -198,7 +248,7 @@ index ea00016..f53c3bb 100644
  			else
  				tracker.mark_fb_read(z_rect);
  		}
-@@ -2986,6 +3086,88 @@ void GSInterface::check_pending_transfer()
+@@ -2986,6 +3122,124 @@ void GSInterface::check_pending_transfer()
  	}
  }
  
@@ -210,6 +260,26 @@ index ea00016..f53c3bb 100644
 +	const uint32_t dbp = transfer_state.copy.bitbltbuf.desc.DBP;
 +	const size_t bytes = size_t(transfer_state.required_qwords) * sizeof(uint64_t);
 +	const uint32_t blocks = uint32_t((bytes + PGS_BLOCK_ALIGNMENT_BYTES - 1) / PGS_BLOCK_ALIGNMENT_BYTES);
++	// The image this one lands on: remembered when only its beginning goes (hd_under), dropped when anything else does.
++	for (auto it = hd_under.begin(); it != hd_under.end();)
++	{
++		const bool touches = dbp < it->second.end && dbp + std::max<uint32_t>(blocks, 1u) > it->first;
++		if (touches && (dbp != it->first || blocks > it->second.covered))
++			it = hd_under.erase(it);
++		else
++			++it;
++	}
++	{
++		auto old = hd_upload_hashes.find(dbp);
++		auto old_shape = hd_upload_shapes.find(dbp);
++		if (old != hd_upload_hashes.end() && old_shape != hd_upload_shapes.end() && !hd_under.count(dbp) && blocks)
++		{
++			const uint32_t w = old_shape->second & 0xFFFu, h = (old_shape->second >> 12) & 0xFFFu, psm = old_shape->second >> 24;
++			const uint32_t old_blocks = w * h * get_bits_per_pixel(psm) / 8 / PGS_BLOCK_ALIGNMENT_BYTES;
++			if (old_blocks >= 2 * blocks)
++				hd_under[dbp] = { old->second, old_shape->second, dbp + old_blocks, blocks };
++		}
++	}
 +	hd_upload_hashes.erase(hd_upload_hashes.lower_bound(dbp), hd_upload_hashes.lower_bound(dbp + std::max<uint32_t>(blocks, 1u)));
 +	hd_upload_shapes.erase(hd_upload_shapes.lower_bound(dbp), hd_upload_shapes.lower_bound(dbp + std::max<uint32_t>(blocks, 1u)));
 +	if (transfer_state.copy.trxpos.desc.DSAX != 0 || transfer_state.copy.trxpos.desc.DSAY != 0 || bytes == 0)
@@ -235,12 +305,14 @@ index ea00016..f53c3bb 100644
 +// such render targets are sampled like ordinary textures and got the old image, which broke whole scenes.
 +void GSInterface::hd_forget(const PageRect &rect)
 +{
-+	if (hd_upload_hashes.empty())
++	if (hd_upload_hashes.empty() && hd_under.empty())
 +		return;
 +	constexpr uint32_t pages = 512; // 4 MiB of VRAM in 8 KiB pages
 +	auto erase = [&](uint32_t first_block, uint32_t end_block) {
 +		hd_upload_hashes.erase(hd_upload_hashes.lower_bound(first_block), hd_upload_hashes.lower_bound(end_block));
 +		hd_upload_shapes.erase(hd_upload_shapes.lower_bound(first_block), hd_upload_shapes.lower_bound(end_block));
++		for (auto it = hd_under.begin(); it != hd_under.end();)
++			it = first_block < it->second.end && end_block > it->first ? hd_under.erase(it) : std::next(it);
 +	};
 +	for (uint32_t y = 0; y < std::max<uint32_t>(rect.page_height, 1u); y++)
 +	{
@@ -275,7 +347,21 @@ index ea00016..f53c3bb 100644
 +	auto tex = hd_upload_hashes.find(tbp0);
 +	if (tex == hd_upload_hashes.end())
 +		return 0;
-+	uint64_t key = tex->second;
++	return hd_mix_clut(tex->second, psm);
++}
++
++// A texture of the size and format of the image underneath (HdUnder): that image's key, 0 for any other.
++uint64_t GSInterface::hd_under_key(const TextureDescriptor &desc) const
++{
++	auto it = hd_under.find(uint32_t(desc.tex0.desc.TBP0));
++	const uint32_t want = ((1u << uint32_t(desc.tex0.desc.TW)) & 0xFFFu) | (((1u << uint32_t(desc.tex0.desc.TH)) & 0xFFFu) << 12) |
++	                      (uint32_t(desc.tex0.desc.PSM) << 24);
++	return it != hd_under.end() && it->second.shape == want ? hd_mix_clut(it->second.hash, uint32_t(desc.tex0.desc.PSM)) : 0;
++}
++
++uint64_t GSInterface::hd_mix_clut(uint64_t upload, uint32_t psm) const
++{
++	uint64_t key = upload;
 +	if (psm == PSMT8 || psm == PSMT4 || psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH)
 +	{
 +		if (hd_current_clut)
@@ -287,7 +373,7 @@ index ea00016..f53c3bb 100644
  void GSInterface::flush_pending_transfer(bool keep_alive)
  {
  	if (transfer_state.host_to_local_active &&
-@@ -3014,6 +3196,8 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
+@@ -3014,6 +3268,8 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
  		transfer_state.copy.host_data_size = transfer_state.host_to_local_payload.size() * sizeof(uint64_t);
  		transfer_state.copy.host_data_size_offset = transfer_state.last_flushed_qwords * sizeof(uint64_t);
  		transfer_state.copy.host_data_size_required = transfer_state.required_qwords * sizeof(uint64_t);
@@ -296,7 +382,7 @@ index ea00016..f53c3bb 100644
  
  		// This is an arbitrarily chosen value to deal with known problematic games.
  		constexpr uint32_t CopyCacheHazardLimit = 400;
-@@ -3205,6 +3389,7 @@ void GSInterface::init_transfer()
+@@ -3205,6 +3461,7 @@ void GSInterface::init_transfer()
  		                                  transfer_state.copy.bitbltbuf.desc.SPSM);
  
  		transfer_state.copy.needs_shadow_vram = tracker.mark_transfer_copy(dst_rect, src_rect);
@@ -304,7 +390,7 @@ index ea00016..f53c3bb 100644
  		tracker.invalidate_texture_cache(render_pass.clut_instance);
  		renderer.copy_vram(transfer_state.copy, dst_rect);
  		invalidate_promoted_backbuffer(transfer_state.copy.bitbltbuf.desc.DBP / PGS_BLOCKS_PER_PAGE);
-@@ -4264,6 +4449,37 @@ const void *GSInterface::map_vram_read(size_t offset, size_t size)
+@@ -4264,6 +4521,37 @@ const void *GSInterface::map_vram_read(size_t offset, size_t size)
  	return static_cast<const uint8_t *>(renderer.begin_host_vram_access()) + offset;
  }
  
@@ -342,7 +428,33 @@ index ea00016..f53c3bb 100644
  void GSInterface::flush()
  {
  	flush_pending_transfer(true);
-@@ -4445,6 +4661,8 @@ void GSInterface::set_debug_mode(const DebugMode &mode)
+@@ -4436,6 +4724,25 @@ const GIFPath &GSInterface::get_gif_path(uint32_t path) const
+ 	return paths[path];
+ }
+ 
++bool GSInterface::set_light_sampling(bool light)
++{
++	const uint32_t want = light ? 1u : 2u;
++	if (sampling_rate_x_log2 == want || !renderer.can_convert_samples_16_4())
++		return false;
++	if (sampling_rate_x_log2 != sampling_rate_y_log2) // sparse grid: other sample positions
++		return false;
++	flush();
++	sampling_rate_x_log2 = want;
++	sampling_rate_y_log2 = want;
++	renderer.convert_samples_16_4(light);
++	return true;
++}
++
++void GSInterface::set_shading_timestamps(bool enable)
++{
++	renderer.set_shading_timestamps(enable);
++}
++
+ void GSInterface::set_debug_mode(const DebugMode &mode)
+ {
+ 	debug_mode = mode;
+@@ -4445,6 +4752,8 @@ void GSInterface::set_debug_mode(const DebugMode &mode)
  void GSInterface::set_hacks(const Hacks &hacks_)
  {
  	hacks = hacks_;
@@ -352,7 +464,7 @@ index ea00016..f53c3bb 100644
  	if (!hacks.backbuffer_promotion)
  	{
 diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
-index 9f05da8..2e9258d 100644
+index 9f05da8..55b26dd 100644
 --- a/gs/gs_interface.hpp
 +++ b/gs/gs_interface.hpp
 @@ -13,6 +13,8 @@
@@ -364,17 +476,19 @@ index 9f05da8..2e9258d 100644
  #include <type_traits>
  
  namespace ParallelGS
-@@ -204,6 +206,9 @@ struct GSOptions
+@@ -204,6 +206,11 @@ struct GSOptions
  	bool dynamic_super_sampling = false; // If super sampling rate can be toggled in-flight.
  	bool ordered_super_sampling = true; // Prefers ordered grid. Aids debugging.
  	bool super_sampled_textures = false;
 +	// LOCAL PATCH (ps2recomp): anisotropic filtering taps (1 = off), known before the shader variants are precompiled,
 +	// so the variants actually used (they carry the taps) are compiled ahead instead of stalling the first draws.
 +	uint32_t anisotropic = 1;
++	// LOCAL PATCH (ps2recomp): X16 only: set_light_sampling() will be used, compile its shader variants ahead too.
++	bool light_sampling = false;
  };
  
  // Pragmatic hacks which may or may not be useful.
-@@ -234,6 +239,16 @@ struct Hacks
+@@ -234,6 +241,16 @@ struct Hacks
  	// Can squeeze out more performance on lower powered devices in some cases
  	// where games abuse the GS's fill rate for e.g. ridiculously expensive fogging effects.
  	bool allow_blend_demote = false;
@@ -391,7 +505,19 @@ index 9f05da8..2e9258d 100644
  };
  
  class SignalInterface
-@@ -281,6 +296,10 @@ public:
+@@ -256,6 +273,11 @@ public:
+ 	void reset_context_state();
+ 
+ 	void set_super_sampling_rate(SuperSampling super_sampling, bool ordered_grid, bool super_sampled_textures);
++	// LOCAL PATCH (ps2recomp): between frames, 16 samples per pixel <-> 4, for a moment that is too heavy at 16. Nothing
++	// waits and nothing is lost: what is in memory is converted on the GPU. The scanout keeps its size.
++	bool set_light_sampling(bool light);
++	// Shading GPU time only, cheap enough to stay on (get_accumulated_timestamps).
++	void set_shading_timestamps(bool enable);
+ 	void set_debug_mode(const DebugMode &mode);
+ 	void set_hacks(const Hacks &hacks);
+ 
+@@ -281,6 +303,10 @@ public:
  	void *map_vram_write(size_t offset, size_t size);
  	void end_vram_write(size_t offset, size_t size);
  	const void *map_vram_read(size_t offset, size_t size);
@@ -402,7 +528,7 @@ index 9f05da8..2e9258d 100644
  
  	void flush();
  
-@@ -303,6 +322,9 @@ public:
+@@ -303,6 +329,9 @@ public:
  
  	void read_transfer_fifo(void *data, uint32_t num_128b_words);
  
@@ -412,7 +538,7 @@ index 9f05da8..2e9258d 100644
  private:
  	friend class PageTracker;
  	void flush(PageTrackerFlushFlags flags, FlushReason reason);
-@@ -340,6 +362,20 @@ private:
+@@ -340,6 +369,27 @@ private:
  		uint32_t fifo_readback_128b_size = 0;
  	} transfer_state;
  
@@ -423,6 +549,13 @@ index 9f05da8..2e9258d 100644
 +	std::unordered_map<Util::Hash, uint64_t> hd_pending_textures;
 +	std::unordered_map<uint64_t, uint64_t> hd_hash_cache; // LOCAL PATCH: hd_upload_fingerprint -> hd_upload_hash
 +	std::map<uint32_t, uint32_t> hd_upload_shapes; // same keys: RRW | RRH << 12 | DPSM << 24 of that upload
++	// An image whose first part was overwritten by a smaller upload (the font sheet: its first quarter is where the game
++	// puts each page of text, the digits in the rest stay). By its start block; end = its last block + 1.
++	struct HdUnder { uint64_t hash; uint32_t shape, end, covered; };
++	std::map<uint32_t, HdUnder> hd_under;
++	uint64_t hd_draw_sheet = 0;
++	uint64_t hd_under_key(const TextureDescriptor &desc) const;
++	uint64_t hd_mix_clut(uint64_t upload, uint32_t psm) const;
 +	uint64_t hd_current_clut = 0;
 +	uint32_t hd_current_cbp = 0;
 +	void hd_note_upload();
@@ -434,7 +567,7 @@ index 9f05da8..2e9258d 100644
  	void check_pending_transfer();
  	void init_transfer();
 diff --git a/gs/gs_renderer.cpp b/gs/gs_renderer.cpp
-index dbe032d..d79ebcf 100644
+index dbe032d..7d00c99 100644
 --- a/gs/gs_renderer.cpp
 +++ b/gs/gs_renderer.cpp
 @@ -10,13 +10,40 @@
@@ -478,7 +611,66 @@ index dbe032d..d79ebcf 100644
  
  #if defined(__clang__)
  #pragma clang diagnostic ignored "-Wformat-security"
-@@ -449,6 +476,16 @@ void GSRenderer::drain_compilation_tasks_nonblock()
+@@ -341,6 +368,58 @@ void GSRenderer::invalidate_super_sampling_state(
+ 	device->wait_idle();
+ }
+ 
++bool GSRenderer::can_convert_samples_16_4() const
++{
++	return device && buffers.gpu && buffers.gpu->get_create_info().size >= vram_size * 18;
++}
++
++// LOCAL PATCH (ps2recomp): the sample slices follow the base copy and the reference (slice s at (s + 2) * vram_size).
++// Sample q of the 4-sample grid sits exactly where sample 4q of the 16-sample one does, and stands for 4q .. 4q+3.
++void GSRenderer::convert_samples_16_4(bool to_4)
++{
++	if (!can_convert_samples_16_4())
++		return;
++	flush_submit(0);
++	auto cmd = device->request_command_buffer();
++	cmd->begin_region("convert-samples");
++	cmd->barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
++	             VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
++	const auto copy = [&](uint32_t dst, uint32_t src) {
++		cmd->copy_buffer(*buffers.gpu, vram_size * (dst + 2), *buffers.gpu, vram_size * (src + 2), vram_size);
++	};
++	const auto wait = [&]() {
++		cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++		             VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
++	};
++	if (to_4)
++	{
++		for (uint32_t q = 1; q < 4; q++) // 1 <- 4, 2 <- 8, 3 <- 12: none reads what another wrote
++			copy(q, 4 * q);
++	}
++	else
++	{
++		for (uint32_t q = 1; q < 4; q++)
++			for (uint32_t i = 0; i < 4; i++)
++				copy(4 * q + i, q);
++		wait(); // 1..3 were read above, now they become copies of 0
++		for (uint32_t i = 1; i < 4; i++)
++			copy(i, 0);
++	}
++	cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++	             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
++	cmd->end_region();
++	device->submit(cmd);
++
++	if (!buffers.phase_lut_other)
++	{
++		auto current = buffers.phase_lut;
++		init_phase_lut(to_4 ? 1 : 2, to_4 ? 1 : 2);
++		buffers.phase_lut_other = std::move(current);
++	}
++	else
++		std::swap(buffers.phase_lut, buffers.phase_lut_other);
++}
++
+ SuperSampling GSRenderer::get_max_supported_super_sampling() const
+ {
+ 	SuperSampling max_ssaa = SuperSampling::X4;
+@@ -449,6 +528,16 @@ void GSRenderer::drain_compilation_tasks_nonblock()
  	compilation_tasks.erase(itr, compilation_tasks.end());
  }
  
@@ -495,7 +687,7 @@ index dbe032d..d79ebcf 100644
  bool GSRenderer::can_potentially_super_sample() const
  {
  	return buffers.gpu->get_create_info().size > vram_size * 2;
-@@ -463,8 +500,18 @@ void GSRenderer::kick_compilation_tasks()
+@@ -463,8 +552,18 @@ void GSRenderer::kick_compilation_tasks()
  		return;
  	}
  
@@ -514,7 +706,7 @@ index dbe032d..d79ebcf 100644
  	compilation_tasks_active = true;
  
  	{
-@@ -501,6 +548,10 @@ void GSRenderer::kick_compilation_tasks()
+@@ -501,6 +600,10 @@ void GSRenderer::kick_compilation_tasks()
  			{ PSMCT24, PSMZ16S },
  			{ PSMCT32, PSMZ16S },
  			{ PSMCT16S, PSMZ16S },
@@ -525,7 +717,7 @@ index dbe032d..d79ebcf 100644
  			{ PSMCT24, UINT32_MAX },
  			{ PSMCT32, UINT32_MAX },
  			{ PSMCT16S, UINT32_MAX },
-@@ -548,11 +599,22 @@ void GSRenderer::kick_compilation_tasks()
+@@ -548,11 +651,22 @@ void GSRenderer::kick_compilation_tasks()
  				{
  					for (auto &rates : sampling_rates)
  					{
@@ -549,7 +741,7 @@ index dbe032d..d79ebcf 100644
  									continue;
  							}
  							else if (feedback.feedback_psm != 0 || feedback.feedback_cpsm != 0)
-@@ -566,8 +628,9 @@ void GSRenderer::kick_compilation_tasks()
+@@ -566,8 +680,9 @@ void GSRenderer::kick_compilation_tasks()
  							cmd->set_specialization_constant(6, feedback.feedback_psm);
  							cmd->set_specialization_constant(7, feedback.feedback_cpsm);
  
@@ -560,7 +752,7 @@ index dbe032d..d79ebcf 100644
  							cmd->set_specialization_constant(5, active_flags);
  							cmd->extract_pipeline_state(deferred);
  							tasks.push_back(deferred);
-@@ -583,7 +646,13 @@ void GSRenderer::kick_compilation_tasks()
+@@ -583,7 +698,13 @@ void GSRenderer::kick_compilation_tasks()
  							if (rates.sample_x == 0 && rates.sample_y == 0 && can_potentially_super_sample())
  							{
  								cmd->set_specialization_constant(
@@ -575,7 +767,7 @@ index dbe032d..d79ebcf 100644
  								cmd->extract_pipeline_state(deferred);
  								tasks.push_back(deferred);
  							}
-@@ -599,6 +668,9 @@ void GSRenderer::kick_compilation_tasks()
+@@ -599,6 +720,9 @@ void GSRenderer::kick_compilation_tasks()
  
  		device->submit_discard(cmd);
  	}
@@ -585,7 +777,7 @@ index dbe032d..d79ebcf 100644
  
  	{
  		Vulkan::DeferredPipelineCompile deferred = {};
-@@ -724,21 +796,32 @@ void GSRenderer::kick_compilation_tasks()
+@@ -724,21 +848,32 @@ void GSRenderer::kick_compilation_tasks()
  		device->submit_discard(cmd);
  	}
  
@@ -625,7 +817,7 @@ index dbe032d..d79ebcf 100644
  			for (auto &task: moved_tasks)
  			{
  				// If we destroy the device before threads are done spinning.
-@@ -753,6 +836,184 @@ void GSRenderer::kick_compilation_tasks()
+@@ -753,6 +888,196 @@ void GSRenderer::kick_compilation_tasks()
  	}
  }
  
@@ -783,6 +975,18 @@ index dbe032d..d79ebcf 100644
 +			cmd->extract_pipeline_state(compile);
 +			if (noted_pipelines.insert(compile.hash).second)
 +				tasks.push_back(compile);
++			// The same at 4 samples per pixel (set_light_sampling): only these two programs carry the rate.
++			const bool draws = programs[rec.program] == shaders.ubershader[0][0] || programs[rec.program] == shaders.ubershader[0][1];
++			if (light_sampling && (draws || programs[rec.program] == shaders.triangle_setup) && rec.spec[0] == 2 && rec.spec[1] == 2)
++			{
++				cmd->set_specialization_constant(0, 1);
++				cmd->set_specialization_constant(1, 1);
++				if (draws && !device->supports_subgroup_size_log2(true, 6, 6) && device->supports_subgroup_size_log2(true, 2, 6))
++					cmd->set_subgroup_size_log2(true, 2, 6);
++				cmd->extract_pipeline_state(compile);
++				if (noted_pipelines.insert(compile.hash).second)
++					tasks.push_back(compile);
++			}
 +		}
 +		device->submit_discard(cmd);
 +	}
@@ -810,7 +1014,7 @@ index dbe032d..d79ebcf 100644
  GSRenderer::GSRenderer(PageTracker &tracker_)
  	: tracker(tracker_), compilation_tasks_active(false)
  {
-@@ -844,6 +1105,22 @@ bool GSRenderer::init(Vulkan::Device *device_, const GSOptions &options)
+@@ -844,6 +1169,23 @@ bool GSRenderer::init(Vulkan::Device *device_, const GSOptions &options)
  	descriptor_timeline = device->request_semaphore(VK_SEMAPHORE_TYPE_TIMELINE);
  	init_luts();
  
@@ -829,11 +1033,12 @@ index dbe032d..d79ebcf 100644
 +		default: precompile_rate_x = 0; precompile_rate_y = 0; break;
 +		}
 +	}
++	light_sampling = options.light_sampling;
 +	precompile_pipeline_list(); // LOCAL PATCH (ps2recomp)
  	kick_compilation_tasks();
  
  	// Reserve 1/3 of our budget to slab-allocate image handles.
-@@ -1036,6 +1313,8 @@ GSRenderer::~GSRenderer()
+@@ -1036,6 +1378,8 @@ GSRenderer::~GSRenderer()
  	// Need to get rid of any command buffer handles at the very least. Otherwise, we deadlock the device.
  	flush_submit(0);
  	drain_compilation_tasks();
@@ -842,7 +1047,7 @@ index dbe032d..d79ebcf 100644
  
  	{
  		std::lock_guard<std::mutex> holder{timeline_lock};
-@@ -1102,11 +1381,13 @@ void GSRenderer::flush_qword_clears()
+@@ -1102,11 +1446,13 @@ void GSRenderer::flush_qword_clears()
  
  	if (wgx <= device->get_gpu_properties().limits.maxComputeWorkGroupCount[0])
  	{
@@ -856,7 +1061,7 @@ index dbe032d..d79ebcf 100644
  		clear_cmd->dispatch(0xffff, (wgx + 0xfffe) / 0xffff, 1);
  	}
  
-@@ -1307,6 +1588,11 @@ void GSRenderer::recycle_image_handle(Vulkan::ImageHandle image)
+@@ -1307,6 +1653,11 @@ void GSRenderer::recycle_image_handle(Vulkan::ImageHandle image)
  {
  	// Have to defer this until render pass is flushed, since an invalidate doesn't mean the texture is
  	// immune from reuse.
@@ -868,7 +1073,7 @@ index dbe032d..d79ebcf 100644
  	if (Util::is_pow2(image->get_width()) && Util::is_pow2(image->get_height()) &&
  	    image->get_width() <= 1024 && image->get_height() <= 1024)
  	{
-@@ -1353,7 +1639,295 @@ Vulkan::ImageHandle GSRenderer::copy_cached_texture(const Vulkan::Image &img, co
+@@ -1353,7 +1704,295 @@ Vulkan::ImageHandle GSRenderer::copy_cached_texture(const Vulkan::Image &img, co
  	return copy_img;
  }
  
@@ -1165,7 +1370,7 @@ index dbe032d..d79ebcf 100644
  {
  	if (!device)
  		return {};
-@@ -1423,7 +1997,253 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
+@@ -1423,7 +2062,253 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
  	barrier.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
  
  	post_image_barriers.push_back(barrier);
@@ -1420,7 +1625,7 @@ index dbe032d..d79ebcf 100644
  
  	if (enable_timestamps)
  	{
-@@ -1431,7 +2251,7 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
+@@ -1431,7 +2316,7 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
  		device->register_time_interval("CPU", std::move(start_ts), std::move(end_ts), "create-cached-texture");
  	}
  
@@ -1429,7 +1634,7 @@ index dbe032d..d79ebcf 100644
  }
  
  void GSRenderer::allocate_upload_indirection(TextureAnalysis &analysis, TextureUpload &upload)
-@@ -2019,6 +2839,7 @@ void GSRenderer::dispatch_triangle_setup(Vulkan::CommandBuffer &cmd, const Rende
+@@ -2019,6 +2904,7 @@ void GSRenderer::dispatch_triangle_setup(Vulkan::CommandBuffer &cmd, const Rende
  	if (enable_timestamps)
  		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
  	cmd.checkpoint("triangle-setup");
@@ -1437,7 +1642,7 @@ index dbe032d..d79ebcf 100644
  	cmd.dispatch((rp.num_primitives + 63) / 64, 1, 1);
  	if (enable_timestamps)
  	{
-@@ -2085,6 +2906,7 @@ void GSRenderer::dispatch_single_sample_heuristic(Vulkan::CommandBuffer &cmd, co
+@@ -2085,6 +2971,7 @@ void GSRenderer::dispatch_single_sample_heuristic(Vulkan::CommandBuffer &cmd, co
  		}
  
  		cmd.push_constants(&push, 0, sizeof(push));
@@ -1445,7 +1650,7 @@ index dbe032d..d79ebcf 100644
  		cmd.dispatch_indirect(*indirect_single_sample_heuristic.buffer, indirect_single_sample_heuristic.offset);
  	}
  
-@@ -2185,6 +3007,7 @@ void GSRenderer::dispatch_binning(Vulkan::CommandBuffer &cmd, const RenderPass &
+@@ -2185,6 +3072,7 @@ void GSRenderer::dispatch_binning(Vulkan::CommandBuffer &cmd, const RenderPass &
  	uint32_t tiles_x = align_coarse_tiles(inst.coarse_tiles_width, hier_binning) / hier_binning;
  	uint32_t tiles_y = align_coarse_tiles(inst.coarse_tiles_height, hier_binning) / hier_binning;
  	cmd.checkpoint("binning");
@@ -1453,7 +1658,7 @@ index dbe032d..d79ebcf 100644
  	cmd.dispatch(tiles_x, tiles_y, 1);
  
  	if (enable_timestamps)
-@@ -2447,6 +3270,7 @@ void GSRenderer::dispatch_shading_commands(
+@@ -2447,6 +3335,7 @@ void GSRenderer::dispatch_shading_commands(
  			                       *work_list_super_sample.buffer, work_list_super_sample.offset + 256, VK_WHOLE_SIZE);
  			if (debug)
  				cmd.insert_label("super-sample");
@@ -1461,7 +1666,7 @@ index dbe032d..d79ebcf 100644
  			cmd.dispatch_indirect(*work_list_super_sample.buffer, work_list_super_sample.offset);
  		}
  
-@@ -2457,6 +3281,7 @@ void GSRenderer::dispatch_shading_commands(
+@@ -2457,6 +3346,7 @@ void GSRenderer::dispatch_shading_commands(
  		                       VK_WHOLE_SIZE);
  		if (debug)
  			cmd.insert_label("single-sample");
@@ -1469,7 +1674,7 @@ index dbe032d..d79ebcf 100644
  		cmd.dispatch_indirect(*work_list_single_sample.buffer, work_list_single_sample.offset);
  
  		if (post_barrier || debug)
-@@ -2647,6 +3472,7 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
+@@ -2647,6 +3537,7 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
  	if (bound_texture_has_array)
  		variant_flags |= VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT;
  
@@ -1477,7 +1682,7 @@ index dbe032d..d79ebcf 100644
  	cmd.set_specialization_constant(5, variant_flags);
  
  	assert(inst.sampling_rate_x_log2 <= 2);
-@@ -2813,6 +3639,7 @@ void GSRenderer::emit_copy_vram(Vulkan::CommandBuffer &cmd,
+@@ -2813,6 +3704,7 @@ void GSRenderer::emit_copy_vram(Vulkan::CommandBuffer &cmd,
  		if (num_wgs == MaxWorkgroups)
  		{
  			cmd.checkpoint("copy-vram");
@@ -1485,7 +1690,7 @@ index dbe032d..d79ebcf 100644
  			cmd.dispatch(num_wgs, 1, 1);
  			max_wgs -= num_wgs;
  			work_items = cmd.allocate_typed_constant_data<uvec4>(1, 0, std::min<uint32_t>(MaxWorkgroups, max_wgs));
-@@ -2875,6 +3702,7 @@ void GSRenderer::emit_copy_vram(Vulkan::CommandBuffer &cmd,
+@@ -2875,6 +3767,7 @@ void GSRenderer::emit_copy_vram(Vulkan::CommandBuffer &cmd,
  	if (num_wgs)
  	{
  		cmd.checkpoint("copy-vram");
@@ -1493,7 +1698,41 @@ index dbe032d..d79ebcf 100644
  		cmd.dispatch(num_wgs, 1, 1);
  	}
  }
-@@ -3517,6 +4345,7 @@ void GSRenderer::dispatch_texture_analysis(Vulkan::CommandBuffer &cmd, const Ren
+@@ -3248,7 +4141,7 @@ void GSRenderer::flush_rendering(const RenderPass &rp)
+ 	// Flush rendering work.
+ 	{
+ 		Vulkan::QueryPoolHandle start_ts, end_ts;
+-		if (enable_timestamps)
++		if (enable_timestamps || shading_timestamps)
+ 			start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 
+ 		if (rp.num_instances == 1)
+@@ -3335,7 +4228,7 @@ void GSRenderer::flush_rendering(const RenderPass &rp)
+ 		            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+ 		            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+ 
+-		if (enable_timestamps)
++		if (enable_timestamps || shading_timestamps)
+ 		{
+ 			end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 			device->register_time_interval("GPU", start_ts, end_ts, "shading");
+@@ -3368,6 +4261,15 @@ Vulkan::ImageHandle GSRenderer::pull_image_handle_from_slab(
+ 	if (pool.empty())
+ 		return {};
+ 
++	// LOCAL PATCH (ps2recomp): made for the other sampling rate (set_light_sampling): of no use now.
++	while (samples > 1 && !pool.empty() && pool.back()->get_create_info().layers != samples + 1)
++	{
++		total_image_slab_size -= (sizeof(uint32_t) << (W + H)) * pool.back()->get_create_info().layers;
++		pool.pop_back();
++	}
++	if (pool.empty())
++		return {};
++
+ 	auto res = std::move(pool.back());
+ 	pool.pop_back();
+ 	assert(total_image_slab_size >= (sizeof(uint32_t) << (W + H)) * res->get_create_info().layers);
+@@ -3517,6 +4419,7 @@ void GSRenderer::dispatch_texture_analysis(Vulkan::CommandBuffer &cmd, const Ren
  	} push = { rp.num_primitives, uint32_t(texture_analysis.size()), ssaa_sample_offset };
  	cmd.push_constants(&push, 0, sizeof(push));
  	cmd.checkpoint("texture-analysis");
@@ -1501,7 +1740,7 @@ index dbe032d..d79ebcf 100644
  	cmd.dispatch((rp.num_primitives + 255) / 256, 1, 1);
  }
  
-@@ -3641,6 +4470,7 @@ void GSRenderer::upload_texture(const TextureUpload &upload)
+@@ -3641,6 +4544,7 @@ void GSRenderer::upload_texture(const TextureUpload &upload)
  
  		cmd.checkpoint("upload-texture");
  
@@ -1509,7 +1748,7 @@ index dbe032d..d79ebcf 100644
  		if (upload.indirection.buffer)
  			cmd.dispatch_indirect(*upload.indirection.indirect, upload.indirection.indirect_offset);
  		else
-@@ -3841,6 +4671,7 @@ void GSRenderer::flush_palette_upload()
+@@ -3841,6 +4745,7 @@ void GSRenderer::flush_palette_upload()
  					insert_label(cmd, "Split [%u, %u)", push.wg_offset, push.wg_offset + push.count);
  
  				cmd.checkpoint("flush-palette-upload");
@@ -1517,7 +1756,7 @@ index dbe032d..d79ebcf 100644
  				cmd.dispatch(1, 1, 1);
  
  				if (out_of_order_read)
-@@ -3872,6 +4703,7 @@ void GSRenderer::flush_palette_upload()
+@@ -3872,6 +4777,7 @@ void GSRenderer::flush_palette_upload()
  	if (device->consumes_debug_markers())
  		insert_label(cmd, "Split [%u, %u)", push.wg_offset, push.wg_offset + push.count);
  	cmd.checkpoint("flush-palette-upload");
@@ -1525,7 +1764,7 @@ index dbe032d..d79ebcf 100644
  	cmd.dispatch(1, 1, 1);
  
  	if (enable_timestamps)
-@@ -3914,6 +4746,93 @@ void GSRenderer::flush_cache_upload()
+@@ -3914,6 +4820,93 @@ void GSRenderer::flush_cache_upload()
  	for (auto &upload : texture_uploads)
  		upload_texture(upload);
  
@@ -1619,7 +1858,7 @@ index dbe032d..d79ebcf 100644
  	if (enable_timestamps)
  	{
  		end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-@@ -4131,7 +5050,7 @@ void GSRenderer::sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::I
+@@ -4131,7 +5124,7 @@ void GSRenderer::sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::I
                                       const Vulkan::Image *promoted)
  {
  	cmd.image_barrier(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
@@ -1628,7 +1867,7 @@ index dbe032d..d79ebcf 100644
  
  	Vulkan::RenderPassInfo rp_info;
  	rp_info.num_color_attachments = 1;
-@@ -4260,6 +5179,37 @@ bool GSRenderer::vsync_can_skip(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4260,6 +5253,37 @@ bool GSRenderer::vsync_can_skip(const PrivRegisterState &priv, const VSyncInfo &
  	return !scanout_is_interlaced(priv, info);
  }
  
@@ -1666,7 +1905,7 @@ index dbe032d..d79ebcf 100644
  ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &info,
                                  uint32_t sampling_rate_x_log2, uint32_t sampling_rate_y_log2,
                                  const Vulkan::Image *promoted1, const Vulkan::Image *promoted2)
-@@ -4648,7 +5598,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4648,7 +5672,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  				image_info.width *= 2;
  				image_info.height *= 2;
  			}
@@ -1675,7 +1914,7 @@ index dbe032d..d79ebcf 100644
  			sample_crtc_circuit(cmd, *circuit1, priv.dispfb1, rect, super_samples, promoted1);
  			device->set_name(*circuit1, "Circuit1");
  		}
-@@ -4706,7 +5656,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4706,7 +5730,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  				image_info.width *= 2;
  				image_info.height *= 2;
  			}
@@ -1684,7 +1923,7 @@ index dbe032d..d79ebcf 100644
  			sample_crtc_circuit(cmd, *circuit2, priv.dispfb2, rect, super_samples, promoted2);
  			device->set_name(*circuit2, "Circuit2");
  		}
-@@ -4857,7 +5807,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4857,7 +5881,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  		image_info.height--;
  	}
  
@@ -1693,7 +1932,7 @@ index dbe032d..d79ebcf 100644
  
  	device->set_name(*merged, "Merged field");
  
-@@ -4878,7 +5828,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4878,7 +5902,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  	}
  
  	cmd.image_barrier(*merged, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
@@ -1702,7 +1941,7 @@ index dbe032d..d79ebcf 100644
  	                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT);
  
  	// Execution barrier so that we don't render to VRAM before we're done sampling.
-@@ -5084,6 +6034,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -5084,6 +6108,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  			// Is the write-back filtered at all? Probably not, but whatever.
  			cmd.set_texture(0, 1, *view, Vulkan::StockSampler::NearestClamp);
  			cmd.checkpoint("ext-feedback");
@@ -1711,7 +1950,7 @@ index dbe032d..d79ebcf 100644
  			cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
  			            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 diff --git a/gs/gs_renderer.hpp b/gs/gs_renderer.hpp
-index d9acc50..eb42c0d 100644
+index d9acc50..60b9c40 100644
 --- a/gs/gs_renderer.hpp
 +++ b/gs/gs_renderer.hpp
 @@ -5,6 +5,7 @@
@@ -1762,7 +2001,17 @@ index d9acc50..eb42c0d 100644
  	// Should always be called after create_cached_texture().
  	// We'll be able to do some last minute modifications to the upload descriptor
  	// depending on the page tracker state, e.g. to enable shadow copy strategy.
-@@ -367,6 +383,12 @@ private:
+@@ -315,6 +331,9 @@ public:
+ 
+ 	double get_accumulated_timestamps(TimestampType type) const;
+ 	void set_enable_timestamps(bool enable);
++	void set_shading_timestamps(bool enable) { shading_timestamps = enable; } // LOCAL PATCH (ps2recomp)
++	void convert_samples_16_4(bool to_4); // LOCAL PATCH (ps2recomp): GSInterface::set_light_sampling
++	bool can_convert_samples_16_4() const; // room for 16 samples
+ 
+ 	void invalidate_super_sampling_state(uint32_t sampling_rate_x_log2, uint32_t sampling_rate_y_log2);
+ 
+@@ -367,6 +386,12 @@ private:
  	{
  		Vulkan::ImageHandle image;
  		TextureDescriptor desc;
@@ -1775,10 +2024,20 @@ index d9acc50..eb42c0d 100644
  		Scratch scratch;
  		struct
  		{
-@@ -531,8 +553,66 @@ private:
+@@ -412,6 +437,7 @@ private:
+ 		Vulkan::BufferHandle float_rcp_lut;
+ 		Vulkan::BufferViewHandle float_rcp_lut_view;
+ 		Vulkan::ImageHandle phase_lut;
++		Vulkan::ImageHandle phase_lut_other; // LOCAL PATCH (ps2recomp): the 4-sample one while 16 is in use, and back
+ 
+ 		Vulkan::BufferHandle bug_feedback;
+ 
+@@ -531,8 +557,68 @@ private:
  	FlushStats stats = {}, total_stats = {};
  	void check_flush_stats();
  	bool enable_timestamps = false;
++	bool shading_timestamps = false; // LOCAL PATCH (ps2recomp)
++	bool light_sampling = false; // LOCAL PATCH (ps2recomp): GSOptions::light_sampling
 +	uint32_t texture_upscale = 1;
 +	uint32_t aniso_flags = 0; // VARIANT_FLAG_ANISO_OFFSET bits
 +	// LOCAL PATCH (ps2recomp): the sampling rate the options ask for (log2 x, y; ~0u when dynamic): its shader variants

@@ -322,6 +322,7 @@ let mode = INGAME ? 'advanced' : (INIT.mode === 'advanced' ? 'advanced' : 'simpl
 // ------------------------------------------------------------------ settings model
 const DEF = {}; for (const d of INIT.schema) DEF[d.id] = d;
 const VAL = Object.assign({}, INIT.values);
+let BASE = Object.assign({}, INIT.values); // what settings.ini has: only what differs is sent
 const val = id => (id in VAL ? VAL[id] : (DEF[id] ? DEF[id].def : ''));
 const isVulkan = () => val('video.renderer') === 'vulkan';
 const lang = () => (val('interface.language') === 'en' ? 'en' : 'pt');
@@ -365,6 +366,7 @@ const TEXT = {
   'game.hd_textures': [['Texturas HD', 'Troca as texturas do jogo pelas versões remasterizadas da pasta texturas_hd.'], ['HD textures', 'Replaces the game\'s textures with the remastered ones in the texturas_hd folder.']],
   'video.anisotropic': [['Filtro anisotrópico', 'Chão e paredes nítidos quando vistos de lado, ao longe.'], ['Anisotropic filtering', 'Sharp floors and walls seen at an angle, far away.']],
   'video.texture_upscale': [['Filtro HD de texturas', 'Amplia as texturas com contornos arredondados (estilo xBR) antes do jogo desenhar.'], ['HD texture filter', 'Enlarges textures with rounded edges (xBR style) before the game draws them.']],
+  'video.adaptive_quality': [['Qualidade adaptável', 'Em 4x, suaviza menos as bordas nos instantes pesados demais para a placa, para manter os 60 quadros. O tamanho da imagem não muda.'], ['Adaptive quality', 'At 4x, smooths edges less during moments too heavy for the graphics card, to keep 60 frames. The picture size does not change.']],
   'video.sharp_textures': [['Texturas nítidas', 'Usa sempre o nível mais detalhado das texturas: mais detalhe ao longe, pode cintilar.'], ['Sharp textures', 'Always uses the most detailed texture level: more detail far away, may shimmer.']],
   'game.hd_text': [['Texto HD', 'Diálogos, menus e e-mails com uma fonte nítida no estilo da série. Necessário para a tradução.'], ['HD text', 'Dialogue, menus and mail in a sharp font in the series\' style. Needed by the translation.']],
   'video.sharpening': [['Nitidez', 'Realça os detalhes da imagem pronta sem criar halos.'], ['Sharpening', 'Brings out detail in the finished picture without halos.']],
@@ -443,7 +445,7 @@ const ICON = {
 };
 const TABS = [
   {id: 'graficos', name: ['GRÁFICOS', 'GRAPHICS'], icon: 'gfx', groups: [
-    [['RENDERIZAÇÃO', 'RENDERING'], ['video.renderer', 'video.internal_resolution']],
+    [['RENDERIZAÇÃO', 'RENDERING'], ['video.renderer', 'video.internal_resolution', 'video.adaptive_quality']],
     [['TEXTURAS', 'TEXTURES'], ['game.hd_textures', 'video.anisotropic', 'video.texture_upscale', 'video.sharp_textures']],
     [['IMAGEM', 'PICTURE'], ['game.hd_text', 'video.sharpening', 'video.antialias']],
   ]},
@@ -473,7 +475,8 @@ const TABS = [
   ]},
 ];
 const NEEDS = {
-  'video.internal_resolution': isVulkan, 'video.texture_upscale': isVulkan, 'video.sharp_textures': isVulkan, 'game.hd_textures': isVulkan,
+  'video.internal_resolution': isVulkan, 'video.adaptive_quality': () => isVulkan() && val('video.internal_resolution') === '4',
+  'video.texture_upscale': isVulkan, 'video.sharp_textures': isVulkan, 'game.hd_textures': isVulkan,
   'video.postfx_ssao': isVulkan, 'video.postfx_dof': isVulkan, 'video.postfx_lut_strength': () => val('video.postfx_lut') !== 'off',
   'video.hud': () => val('video.aspect') !== '4:3', 'input.mouse_sensitivity': () => val('input.mouse_look') !== 'off',
   'performance.gs_threads': () => val('video.renderer') === 'software',
@@ -529,7 +532,7 @@ function applyPreset(p) {
 // ------------------------------------------------------------------ host messages
 function send(command, withValues) {
   let text = command;
-  if (withValues) for (const id in VAL) if (DEF[id]) text += '\n' + id + '=' + VAL[id];
+  if (withValues) for (const id in VAL) if (DEF[id] && VAL[id] !== BASE[id]) { text += '\n' + id + '=' + VAL[id]; BASE[id] = VAL[id]; }
   if (host) host.postMessage(text); else console.log('[host]', text);
 }
 let saveTimer = 0;
@@ -556,7 +559,11 @@ if (host) host.addEventListener('message', e => {
   if (m === 'saved' || m === 'saved:live' || m === 'saved:restart') {
     if (m === 'saved:restart') restartNeeded = true;
     document.querySelectorAll('.savemsg').forEach(x => { x.textContent = restartNeeded ? t('savedRestart') : t('saved'); x.className = 'savemsg ok'; });
-  } else if (m.startsWith('error:')) { toast(m.slice(6), true); setGame('idle'); }
+  } else if (m.startsWith('values:')) {
+    const now = JSON.parse(m.slice(7)), lang = val('interface.language');
+    Object.assign(VAL, now); BASE = Object.assign({}, now);
+    if (val('interface.language') !== lang) applyLanguage(); else renderAll();
+  } else if (m.startsWith('error:')) { BASE = {}; toast(m.slice(6), true); setGame('idle'); }
   else if (m === 'starting') setGame('starting');
   else if (m === 'running') setGame('running');
   else if (m === 'exited') setGame('idle');

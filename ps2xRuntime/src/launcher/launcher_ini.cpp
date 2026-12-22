@@ -1,6 +1,7 @@
 #include "launcher_ini.h"
 
 #include <cctype>
+#include <filesystem>
 #include <fstream>
 
 namespace launcher
@@ -58,12 +59,21 @@ namespace launcher
 
     bool Ini::save(const std::string &path) const
     {
-        std::ofstream out(path, std::ios::trunc);
+        // Written beside the file and then put in its place, so a crash in the middle never leaves half a file.
+        const std::filesystem::path target(path);
+        std::filesystem::path partial = target;
+        partial += ".tmp";
+        std::ofstream out(partial, std::ios::trunc);
         if (!out)
             return false;
         for (const std::string &line : m_lines)
             out << line << '\n';
-        return static_cast<bool>(out);
+        out.close();
+        if (!out)
+            return false;
+        std::error_code error;
+        std::filesystem::rename(partial, target, error);
+        return !error;
     }
 
     std::string Ini::get(const std::string &section, const std::string &key, const std::string &fallback) const

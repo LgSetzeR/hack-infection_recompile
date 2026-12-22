@@ -7,7 +7,8 @@
 //
 // Page -> host messages: one string, first line the command, then key=value lines (the page's send()):
 //   save | play | stop | mute | minimize | maximize | close | opensaves | openfolder | browseiso | installiso
-// Host -> page: saved | starting | running | exited | error:<text> | iso:ok|<path>|<text> | iso:bad|<path>|<text> |
+// ("save" and "play" carry only the settings the player changed.)
+// Host -> page: values:<json, settings.ini again after the game ran> | saved | starting | running | exited | error:<text> | iso:ok|<path>|<text> | iso:bad|<path>|<text> |
 //   install:<percent>|<file> | installed | install-error:<text> | max:0|1
 
 #define WIN32_LEAN_AND_MEAN
@@ -29,12 +30,15 @@
 #include "launcher_ini.h"
 #include "launcher_iso.h"
 #include "launcher_settings_map.h"
+#include "webview_job.h"
+#include "runtime/ps2_settings.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -63,10 +67,13 @@ namespace
     ComPtr<ICoreWebView2> g_view;
     HANDLE g_gameProcess = nullptr;
     DWORD g_gamePid = 0;
+    HANDLE g_gameJob = nullptr;     // the game and what it starts: a restart from the F1 menu is a new process
+    ULONGLONG g_stopDeadline = 0;   // LOG OUT: when to give up waiting for the game to close by itself
     bool g_reportedRunning = false;
     std::wstring g_shotPath; // HACK_LAUNCHER_SHOT test hook
 
     constexpr UINT kPageMessage = WM_APP + 1; // a worker thread hands the page a message (lParam: new std::wstring)
+    constexpr const char *kIncomplete = "instalacao_incompleta.txt"; // in the game folder while the disc is being copied
     constexpr const char *kBootFile = "SLUS_202.67"; // .hack//INFECTION (USA)
     constexpr const wchar_t *kTitle = L".hack//INFECTION";
     constexpr UINT_PTR kWatchTimer = 1;
@@ -115,15 +122,21 @@ namespace
         std::replace(p.begin(), p.end(), L'\\', L'/');
         std::wstring out = L"file:///";
         for (wchar_t c : p)
-            out += c == L' ' ? std::wstring(L"%20") : c == L'#' ? std::wstring(L"%23") : std::wstring(1, c);
+            out += c == L' ' ? std::wstring(L"%20") : c == L'#' ? std::wstring(L"%23") : c == L'%' ? std::wstring(L"%25") : std::wstring(1, c);
         return out;
     }
 
-    // The game's files are in the game folder (extracted from the user's disc image).
+    // Text for the player, in the language of the launcher ([interface] language: pt, en).
+    std::string tr(const char *pt, const char *en)
+    {
+        return g_game.get("interface", "language", "pt") == "en" ? en : pt;
+    }
+
+    // The game's files are in the game folder (extracted from the user's disc image), all of them.
     bool gameInstalled()
     {
         std::error_code ec;
-        return fs::exists(g_gameDir / kBootFile, ec) && fs::is_directory(g_gameDir / "DATA", ec);
+        return fs::exists(g_gameDir / kBootFile, ec) && fs::is_directory(g_gameDir / "DATA", ec) && !fs::exists(g_gameDir / kIncomplete, ec);
     }
 
     // Where the saves are: [saves] memcard_folder (relative to the game folder), one level up for both cards.
@@ -144,6 +157,7 @@ namespace
     // ------------------------------------------------------------------ the user's own disc image
 
     std::atomic<bool> g_installing{false};
+    std::atomic<bool> g_cancelInstall{false};
     std::thread g_installThread;
 
     fs::path browseForImage()
@@ -207,6 +221,7 @@ namespace
         if (g_installThread.joinable())
             g_installThread.join();
         const fs::path destination = g_gameDir;
+        g_cancelInstall = false;
         g_installThread = std::thread([image, destination]() {
             postFromThread(L"install:0|Lendo o disco...");
             const launcher::iso::Check check = launcher::iso::check(image, kBootFile);
@@ -216,6 +231,10 @@ namespace
                 g_installing = false;
                 return;
             }
+            // Until every file is there the game does not count as installed, whatever interrupts the copy.
+            std::error_code ec;
+            fs::create_directories(destination, ec);
+            std::ofstream(destination / kIncomplete) << "A copia do disco ainda nao terminou: abra o launcher e toque em Instalar para continuar.\n";
             int lastPercent = -1;
             const std::string error = launcher::iso::extractAll(image, destination, [&](int percent, const std::string &file) {
                 if (percent != lastPercent)
@@ -223,8 +242,10 @@ namespace
                     lastPercent = percent;
                     postFromThread(widen("install:" + std::to_string(percent) + "|" + file));
                 }
-                return true;
+                return !g_cancelInstall.load();
             });
+            if (error.empty())
+                fs::remove(destination / kIncomplete, ec);
             postFromThread(error.empty() ? std::wstring(L"installed") : widen("install-error:" + error));
             g_installing = false;
         });
@@ -292,8 +313,14 @@ namespace
 
     bool applyAndSave(const std::map<std::string, std::string> &values, std::string &error)
     {
+        // The page sends what the player changed here; everything else stays as the file has it (the game's F1 menu writes to
+        // it too), and a setting the file lacks is written with its default.
+        g_game.load((g_gameDir / "settings.ini").string());
         const launcher::SettingSet set = [](const char *section, const char *key, const std::string &value)
         { g_game.set(section, key, value); };
+        for (const ps2x::settings::Definition &d : ps2x::settings::definitions())
+            if (g_game.get(d.section, d.key, "\x01") == "\x01")
+                g_game.set(d.section, d.key, d.defaultValue ? d.defaultValue : "");
         launcher::applyPageValues(values, set);
         std::error_code ec;
         fs::create_directories(g_gameDir, ec);
@@ -305,7 +332,81 @@ namespace
         return true;
     }
 
+    // The page gets what settings.ini says now (the game's F1 menu may have changed it).
+    void reloadSettings()
+    {
+        g_game.load((g_gameDir / "settings.ini").string());
+        const launcher::SettingGet get = [](const char *section, const char *key, const char *fallback)
+        { return g_game.get(section, key, fallback); };
+        post(widen("values:" + launcher::valuesJson(get)));
+    }
+
     // ------------------------------------------------------------------ the game process
+
+    // logs/ultimo_jogo.log of the run before becomes logs/jogo_<date>.log; the 8 newest stay.
+    void keepOldLog(const fs::path &logs)
+    {
+        std::error_code ec;
+        const fs::path last = logs / "ultimo_jogo.log";
+        WIN32_FILE_ATTRIBUTE_DATA info{};
+        if (GetFileAttributesExW(last.wstring().c_str(), GetFileExInfoStandard, &info))
+        {
+            FILETIME local{};
+            SYSTEMTIME t{};
+            FileTimeToLocalFileTime(&info.ftLastWriteTime, &local);
+            FileTimeToSystemTime(&local, &t);
+            wchar_t name[64];
+            swprintf(name, 64, L"jogo_%04u%02u%02u_%02u%02u%02u.log", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+            fs::rename(last, logs / name, ec);
+        }
+        std::vector<fs::path> old;
+        for (const auto &entry : fs::directory_iterator(logs, ec))
+        {
+            const std::wstring name = entry.path().filename().wstring();
+            if (name.rfind(L"jogo_", 0) == 0 && entry.path().extension() == L".log")
+                old.push_back(entry.path());
+        }
+        std::sort(old.begin(), old.end());
+        for (size_t i = 0; i + 8 < old.size(); ++i)
+            fs::remove(old[i], ec);
+    }
+
+    // The game program again, started by the one that just ended (F1, "restart the game"); 0 when there is none.
+    DWORD restartedGame()
+    {
+        if (!g_gameJob)
+            return 0;
+        std::vector<uint8_t> buffer(sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) + 256 * sizeof(ULONG_PTR));
+        auto *list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>(buffer.data());
+        if (!QueryInformationJobObject(g_gameJob, JobObjectBasicProcessIdList, list, static_cast<DWORD>(buffer.size()), nullptr))
+            return 0;
+        for (DWORD i = 0; i < list->NumberOfProcessIdsInList; ++i)
+        {
+            const DWORD pid = static_cast<DWORD>(list->ProcessIdList[i]);
+            HANDLE process = pid != g_gamePid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
+            if (!process)
+                continue;
+            wchar_t path[1024] = {};
+            DWORD length = 1024;
+            const bool named = QueryFullProcessImageNameW(process, 0, path, &length) != 0;
+            CloseHandle(process);
+            if (named && _wcsicmp(fs::path(path).filename().wstring().c_str(), g_runner.filename().wstring().c_str()) == 0)
+                return pid;
+        }
+        return 0;
+    }
+
+    void tellAboutCrash(DWORD code)
+    {
+        char hex[16];
+        std::snprintf(hex, sizeof(hex), "0x%08lX", static_cast<unsigned long>(code));
+        const fs::path log = g_root / "logs" / "ultimo_jogo.log";
+        const std::string text = tr("O jogo fechou por causa de um erro (código ", "The game closed because of an error (code ") + hex + ").\n\n" +
+                                 tr("O que aconteceu está neste arquivo; envie-o ao relatar o problema:\n", "What happened is in this file; send it when you report the problem:\n") +
+                                 narrow(log.wstring()) + "\n\n" + tr("Abrir a pasta do arquivo?", "Open the file's folder?");
+        if (MessageBoxW(g_hwnd, widen(text).c_str(), kTitle, MB_ICONERROR | MB_YESNO | MB_SETFOREGROUND) == IDYES)
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + log.wstring() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    }
 
     bool startGame(std::string &error)
     {
@@ -322,6 +423,7 @@ namespace
         }
         std::error_code ec;
         fs::create_directories(g_root / "logs", ec);
+        keepOldLog(g_root / "logs");
         SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
         HANDLE log = CreateFileW((g_root / "logs" / "ultimo_jogo.log").wstring().c_str(), GENERIC_WRITE,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -332,7 +434,7 @@ namespace
         si.hStdError = log != INVALID_HANDLE_VALUE ? log : nullptr;
         PROCESS_INFORMATION pi{};
         std::wstring command = L"\"" + g_runner.wstring() + L"\" \"" + (g_gameDir / kBootFile).wstring() + L"\"";
-        const BOOL ok = CreateProcessW(g_runner.wstring().c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+        const BOOL ok = CreateProcessW(g_runner.wstring().c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
                                        nullptr, g_gameDir.wstring().c_str(), &si, &pi);
         if (log != INVALID_HANDLE_VALUE)
             CloseHandle(log);
@@ -341,7 +443,17 @@ namespace
             error = "Não foi possível iniciar o jogo (erro do Windows " + std::to_string(GetLastError()) + ")";
             return false;
         }
+        if (g_gameJob)
+            CloseHandle(g_gameJob);
+        g_gameJob = CreateJobObjectW(nullptr, nullptr);
+        if (g_gameJob && !AssignProcessToJobObject(g_gameJob, pi.hProcess))
+        {
+            CloseHandle(g_gameJob);
+            g_gameJob = nullptr;
+        }
+        ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
+        g_stopDeadline = 0;
         g_gameProcess = pi.hProcess;
         g_gamePid = pi.dwProcessId;
         g_reportedRunning = false;
@@ -370,11 +482,32 @@ namespace
         }
         if (WaitForSingleObject(g_gameProcess, 0) == WAIT_OBJECT_0)
         {
+            DWORD code = 0;
+            GetExitCodeProcess(g_gameProcess, &code);
             CloseHandle(g_gameProcess);
             g_gameProcess = nullptr;
+            if (const DWORD next = code == 0 && !g_stopDeadline ? restartedGame() : 0)
+            {
+                g_gameProcess = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, next);
+                if (g_gameProcess)
+                {
+                    g_gamePid = next;
+                    reloadSettings();
+                    return;
+                }
+            }
+            g_stopDeadline = 0;
             KillTimer(g_hwnd, kWatchTimer);
             ShowWindow(g_hwnd, SW_RESTORE);
+            reloadSettings();
             post(L"exited");
+            if (code != 0)
+                tellAboutCrash(code);
+            return;
+        }
+        if (g_stopDeadline && GetTickCount64() > g_stopDeadline)
+        {
+            TerminateProcess(g_gameProcess, 0);
             return;
         }
         if (!g_reportedRunning)
@@ -395,7 +528,7 @@ namespace
     {
         if (!g_gameProcess)
             return;
-        // A normal close first (the game saves its settings), then force it after a moment if needed.
+        // A normal close; watchGame() forces it only if the game does not answer for a long time (it may be saving).
         bool closed = false;
         EnumWindows(
             [](HWND hwnd, LPARAM closedFlag) -> BOOL {
@@ -409,8 +542,7 @@ namespace
                 return TRUE;
             },
             reinterpret_cast<LPARAM>(&closed));
-        if (!closed || WaitForSingleObject(g_gameProcess, 3000) == WAIT_TIMEOUT)
-            TerminateProcess(g_gameProcess, 0);
+        g_stopDeadline = GetTickCount64() + (closed ? 15000 : 1000);
     }
 
     // ------------------------------------------------------------------ messages from the page
@@ -549,6 +681,7 @@ namespace
                                             return S_OK;
                                         g_controller = controller;
                                         g_controller->get_CoreWebView2(&g_view);
+                                        endBrowserWithProgram(g_view.Get());
                                         ComPtr<ICoreWebView2Controller2> controller2;
                                         if (SUCCEEDED(g_controller.As(&controller2)))
                                             controller2->put_DefaultBackgroundColor({255, 0x05, 0x0c, 0x16});
@@ -582,14 +715,12 @@ namespace
                                             Callback<ICoreWebView2NavigationCompletedEventHandler>(
                                                 [](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *) -> HRESULT {
                                                     post(IsZoomed(g_hwnd) ? L"max:1" : L"max:0");
+                                                    // Test hook: run a script against the page (e.g. open a tab), before the picture when one is asked for.
+                                                    if (const char *js = std::getenv("HACK_LAUNCHER_JS"))
+                                                        g_view->ExecuteScript(widen("setTimeout(()=>{" + std::string(js) + "},900);").c_str(),
+                                                                              nullptr);
                                                     if (!g_shotPath.empty())
-                                                    {
-                                                        // Test hook: run a script against the page (e.g. open a tab) before the picture.
-                                                        if (const char *js = std::getenv("HACK_LAUNCHER_JS"))
-                                                            g_view->ExecuteScript(widen("setTimeout(()=>{" + std::string(js) + "},900);").c_str(),
-                                                                                  nullptr);
                                                         SetTimer(g_hwnd, kShotTimer, 2600, nullptr);
-                                                    }
                                                     return S_OK;
                                                 })
                                                 .Get(),
@@ -643,6 +774,17 @@ namespace
                 KillTimer(hwnd, kShotTimer);
                 saveShotAndQuit();
             }
+            return 0;
+        case WM_CLOSE:
+            if (g_installing && g_shotPath.empty())
+            {
+                const std::string text = tr("O jogo ainda está sendo instalado.\n\nFechar agora? Depois é só tocar em Instalar: a cópia continua de onde parou.",
+                                            "The game is still being installed.\n\nClose now? Press Install later: the copy goes on from where it stopped.");
+                if (g_installing && MessageBoxW(hwnd, widen(text).c_str(), kTitle, MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                    return 0;
+                g_cancelInstall = true;
+            }
+            DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
             if (g_controller)

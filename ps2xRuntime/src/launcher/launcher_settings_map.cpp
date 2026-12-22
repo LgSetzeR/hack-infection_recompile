@@ -70,8 +70,15 @@ namespace launcher
             js << "]}";
             first = false;
         }
-        js << "],values:{";
-        first = true;
+        js << "],values:" << valuesJson(get);
+        return js.str();
+    }
+
+    std::string valuesJson(const SettingGet &get)
+    {
+        std::ostringstream js;
+        js << "{";
+        bool first = true;
         for (const ps2x::settings::Definition &d : ps2x::settings::definitions())
         {
             js << (first ? "" : ",") << jsonString(std::string(d.section) + "." + d.key) << ":"

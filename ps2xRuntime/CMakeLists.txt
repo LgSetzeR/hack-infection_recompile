@@ -566,6 +566,10 @@ endif()
 # PS2X_RUNNER_ICON=<file.ico>: the game's icon for the Windows executable. GLFW gives its windows
 # the resource named GLFW_ICON, so the window and the taskbar show it too.
 set(PS2X_RUNNER_ICON "" CACHE FILEPATH "Icon (.ico) embedded in the Windows runner executable")
+# LOCAL PATCH: UTF-8 as the program's code page (Windows 10 1903 on), so any folder or user name works, whatever its letters.
+if(WIN32 AND MSVC)
+    target_sources(ps2EntryRunner PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/launcher/utf8.manifest")
+endif()
 if(WIN32 AND PS2X_RUNNER_ICON)
     file(TO_CMAKE_PATH "${PS2X_RUNNER_ICON}" PS2X_RUNNER_ICON_PATH)
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ps2x_runner_icon.rc" "GLFW_ICON ICON \"${PS2X_RUNNER_ICON_PATH}\"\n")
@@ -599,7 +603,9 @@ if(PS2X_PGS_DIR AND NOT PS2X_IS_VITA AND NOT APPLE)
         # LOCAL PATCH: our paraLLEl-GS changes (patches/*.patch: the HD texture filter, video.texture_upscale, anisotropic
         # filtering, video.anisotropic, and the HD
         # texture replacement, PS2X_HD_TEXTURES) are applied
-        # to the checkout once; a checkout they no longer fit still builds, without them.
+        # to the checkout once. They fit the version below; another one stops here instead of quietly building a game
+        # without them (-DPS2X_PGS_UNPATCHED=ON builds it anyway).
+        set(_ps2x_pgs_version cc6184af7e0c03da603045ca371ffa5dae9b0655)
         set(_ps2x_pgs_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/parallel-gs-texture-upscale.patch")
         set(_ps2x_pgs_patched OFF)
         find_package(Git QUIET)
@@ -623,9 +629,15 @@ if(PS2X_PGS_DIR AND NOT PS2X_IS_VITA AND NOT APPLE)
                     set(_ps2x_pgs_patched ON)
                     message(STATUS "[pgs] applied ${_ps2x_pgs_patch}")
                 else()
-                    message(WARNING "[pgs] could not apply ${_ps2x_pgs_patch} (HD texture filter off): ${_ps2x_err}")
+                    message(WARNING "[pgs] could not apply ${_ps2x_pgs_patch}: ${_ps2x_err}")
                 endif()
             endif()
+        endif()
+        if(NOT _ps2x_pgs_patched AND NOT PS2X_PGS_UNPATCHED)
+            message(FATAL_ERROR "[pgs] our changes to paraLLEl-GS are not in ${PS2X_PGS_DIR} (HD textures, filters and "
+                    "anisotropic filtering would be missing). Git is needed, and that checkout must be at commit "
+                    "${_ps2x_pgs_version}: git fetch --depth 1 origin ${_ps2x_pgs_version} && git checkout FETCH_HEAD && "
+                    "git submodule update --init --recursive")
         endif()
         # LOCAL PATCH: the patch also changes the GS ubershader (anisotropic filtering, video.anisotropic); its compiled
         # SPIR-V (gs/shaders/slangmosh.hpp, from Granite's slangmosh: see gs/slangmosh.sh) is kept packed beside the patch
@@ -767,6 +779,7 @@ if(WIN32 AND NOT PS2X_IS_VITA)
         src/launcher/launcher_settings_map.cpp
         src/launcher/launcher_ini.cpp
         src/lib/ps2_settings.cpp
+        src/launcher/utf8.manifest
     )
     set_target_properties(HackLauncher PROPERTIES OUTPUT_NAME "dothack_launcher")
     target_compile_features(HackLauncher PRIVATE cxx_std_20)
@@ -780,18 +793,21 @@ if(WIN32 AND NOT PS2X_IS_VITA)
     if(MSVC)
         target_compile_options(HackLauncher PRIVATE /utf-8)
     endif()
-    # The page (also the in-game F1 menu) next to the launcher and the game program.
-    add_custom_command(TARGET HackLauncher POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/../launcher_assets"
-                "$<TARGET_FILE_DIR:HackLauncher>/launcher_assets")
-    # Shader lists per graphics profile (parallel-gs precompile_pipeline_list reads shader_lists/ next to the program).
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../shader_lists")
-        add_custom_command(TARGET HackLauncher POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/../shader_lists"
-                    "$<TARGET_FILE_DIR:HackLauncher>/shader_lists")
+    # Files the programs read next to them. Copied on every build (only what changed), not after a link: a change to one of
+    # them alone does not link anything again.
+    #   launcher_assets: the launcher's page, also the in-game F1 menu
+    #   shader_lists:    shader lists per graphics profile (parallel-gs precompile_pipeline_list)
+    #   legendas:        translated texts (games/dothack/dothack_subtitles.cpp reads legendas/<language>.tsv)
+    set(HACK_DATA_COMMANDS "")
+    foreach(folder launcher_assets shader_lists legendas)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../${folder}")
+            list(APPEND HACK_DATA_COMMANDS COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${CMAKE_CURRENT_SOURCE_DIR}/../${folder}" "$<TARGET_FILE_DIR:HackLauncher>/${folder}")
+        endif()
+    endforeach()
+    add_custom_target(HackData ALL ${HACK_DATA_COMMANDS} VERBATIM)
+    add_dependencies(HackLauncher HackData)
+    if(TARGET ps2EntryRunner)
+        add_dependencies(ps2EntryRunner HackData)
     endif()
-    # Translated subtitles (games/dothack/dothack_subtitles.cpp reads legendas/<language>.tsv next to the program).
-    add_custom_command(TARGET HackLauncher POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/../legendas"
-                "$<TARGET_FILE_DIR:HackLauncher>/legendas")
 endif()

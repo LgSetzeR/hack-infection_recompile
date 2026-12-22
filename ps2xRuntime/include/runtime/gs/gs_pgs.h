@@ -44,6 +44,8 @@ namespace ps2x::pgs
     bool takeFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height, bool &field);
     // Waits up to `ms` for a new picture (so the window thread neither spins nor redraws the same one).
     void waitFrame(double ms);
+    // How long ago the VSync of the picture taken last came (0 = unknown).
+    double takenFrameAgeMs();
     // PCSX2 backend: pictures finished ever, thrown away because the window queue was full, and waiting now.
     void frameStats(uint64_t &produced, uint64_t &dropped, uint64_t &waiting);
     // Waits for every queued draw and copies GS local memory (sizeBytes from address 0) to dst.
@@ -73,6 +75,7 @@ namespace ps2x::pgs
     inline void vsync() {}
     inline bool takeFrame(std::vector<uint8_t> &, uint32_t &, uint32_t &, bool &) { return false; }
     inline void waitFrame(double) {}
+    inline double takenFrameAgeMs() { return 0.0; }
     inline void frameStats(uint64_t &produced, uint64_t &dropped, uint64_t &waiting) { produced = dropped = waiting = 0; }
     inline bool readVram(uint8_t *, uint32_t) { return false; }
     inline uint64_t hdTextureKey(uint32_t, uint32_t) { return 0; }

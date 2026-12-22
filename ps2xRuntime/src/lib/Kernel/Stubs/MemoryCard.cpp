@@ -1,6 +1,12 @@
 #include "Common.h"
 #include "MemoryCard.h"
 
+#include <chrono>
+#include <thread>
+#if defined(_WIN32)
+#include <io.h>
+#endif
+
 namespace ps2_stubs
 {
     namespace
@@ -74,7 +80,50 @@ namespace ps2_stubs
             FILE *file = nullptr;
             int32_t port = 0;
             std::filesystem::path hostPath;
+            // LOCAL PATCH: a file opened for writing is written beside the original (this path) and takes its place when the
+            // game closes it, so a crash or a forced close in the middle of a save leaves the old save intact.
+            std::filesystem::path partialPath;
+            bool writeFailed = false; // the copy is incomplete: the old file stays
         };
+
+        constexpr const char *kMcPartialSuffix = ".~gravando";
+
+        // Closes the file; one being written takes the original's place. False when that failed.
+        bool finishMcFile(McOpenFile &open)
+        {
+            bool ok = !open.writeFailed;
+            if (open.file)
+            {
+                if (!open.partialPath.empty())
+                {
+                    ok = std::fflush(open.file) == 0;
+#if defined(_WIN32)
+                    ok = _commit(_fileno(open.file)) == 0 && ok;
+#endif
+                }
+                ok = std::fclose(open.file) == 0 && ok;
+                open.file = nullptr;
+            }
+            if (!open.partialPath.empty() && ok)
+            {
+                std::error_code ec;
+                for (int attempt = 0; attempt < 20; ++attempt) // an antivirus may hold the file for a moment
+                {
+                    ec.clear();
+                    std::filesystem::rename(open.partialPath, open.hostPath, ec);
+                    if (!ec)
+                        break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                if (ec)
+                {
+                    std::fprintf(stderr, "[saves] could not replace %s: %s\n", open.hostPath.filename().string().c_str(), ec.message().c_str());
+                    ok = false;
+                }
+            }
+            open.partialPath.clear();
+            return ok;
+        }
 
         struct McPortState
         {
@@ -371,11 +420,7 @@ namespace ps2_stubs
         {
             for (auto &[fd, openFile] : g_mcFiles)
             {
-                if (openFile.file)
-                {
-                    std::fclose(openFile.file);
-                    openFile.file = nullptr;
-                }
+                finishMcFile(openFile);
             }
             g_mcFiles.clear();
         }
@@ -386,10 +431,7 @@ namespace ps2_stubs
             {
                 if (it->second.port == port)
                 {
-                    if (it->second.file)
-                    {
-                        std::fclose(it->second.file);
-                    }
+                    finishMcFile(it->second);
                     it = g_mcFiles.erase(it);
                 }
                 else
@@ -399,7 +441,7 @@ namespace ps2_stubs
             }
         }
 
-        int32_t allocateMcFdLocked(FILE *file, int32_t port, const std::filesystem::path &hostPath)
+        int32_t allocateMcFdLocked(FILE *file, int32_t port, const std::filesystem::path &hostPath, const std::filesystem::path &partialPath)
         {
             if (!file)
             {
@@ -423,14 +465,15 @@ namespace ps2_stubs
                     continue;
                 }
 
-                g_mcFiles.emplace(fd, McOpenFile{file, port, hostPath});
+                g_mcFiles.emplace(fd, McOpenFile{file, port, hostPath, partialPath, false});
                 return fd;
             }
 
             return kMcResultUpLimitHandle;
         }
 
-        FILE *openMcHostFile(const std::filesystem::path &hostPath, uint32_t flags)
+        // partialPath: set to the copy being written (see McOpenFile), left empty for a file only read.
+        FILE *openMcHostFile(const std::filesystem::path &hostPath, uint32_t flags, std::filesystem::path &partialPath)
         {
             const uint32_t access = flags & PS2_FIO_O_RDWR;
             const bool read = (access == PS2_FIO_O_RDONLY) || (access == PS2_FIO_O_RDWR);
@@ -474,7 +517,17 @@ namespace ps2_stubs
                 }
             }
 
-            return std::fopen(hostPath.string().c_str(), mode);
+            if (!write)
+                return std::fopen(hostPath.string().c_str(), mode);
+            partialPath = hostPath;
+            partialPath += kMcPartialSuffix;
+            if (exists && !truncate)
+            {
+                std::filesystem::copy_file(hostPath, partialPath, std::filesystem::copy_options::overwrite_existing, ec);
+                if (ec)
+                    return nullptr;
+            }
+            return std::fopen(partialPath.string().c_str(), mode);
         }
     }
 
@@ -570,7 +623,7 @@ namespace ps2_stubs
             auto it = g_mcFiles.find(fd);
             if (it != g_mcFiles.end())
             {
-                if (!it->second.file || std::fclose(it->second.file) == 0)
+                if (finishMcFile(it->second))
                 {
                     result = kMcResultSucceed;
                 }
@@ -786,6 +839,10 @@ namespace ps2_stubs
                             if (ec)
                             {
                                 break;
+                            }
+                            if (entry.path().filename().string().ends_with(kMcPartialSuffix)) // left by an interrupted save
+                            {
+                                continue;
                             }
                             dirEntries.push_back(entry);
                         }
@@ -1022,14 +1079,15 @@ namespace ps2_stubs
                     }
                     else
                     {
-                        FILE *file = openMcHostFile(hostPath, flags);
+                        std::filesystem::path partialPath;
+                        FILE *file = openMcHostFile(hostPath, flags, partialPath);
                         if (!file)
                         {
                             result = exists ? kMcResultDeniedPermit : kMcResultNoEntry;
                         }
                         else
                         {
-                            result = allocateMcFdLocked(file, port, hostPath);
+                            result = allocateMcFdLocked(file, port, hostPath, partialPath);
                             if (result < 0)
                             {
                                 std::fclose(file);
@@ -1297,6 +1355,7 @@ namespace ps2_stubs
                 }
                 else
                 {
+                    it->second.writeFailed = true;
                     std::clearerr(it->second.file);
                 }
             }

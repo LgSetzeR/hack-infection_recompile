@@ -209,6 +209,18 @@ namespace launcher::iso
             if (!entry.directory)
                 total += entry.size;
         total = std::max<uint64_t>(total, 1);
+        // A full disk is told before copying, not in the middle.
+        {
+            uint64_t missing = 0;
+            std::error_code ec;
+            for (const Entry &entry : entries)
+                if (!entry.directory && !(fs::exists(destination / fs::path(entry.path), ec) && fs::file_size(destination / fs::path(entry.path), ec) == entry.size))
+                    missing += entry.size;
+            fs::create_directories(destination, ec);
+            const fs::space_info space = fs::space(destination, ec);
+            if (!ec && space.available < missing + (64ull << 20))
+                return "Falta espaço no disco: a instalação precisa de mais " + std::to_string((missing + (64ull << 20) - space.available + (1ull << 20) - 1) >> 20) + " MB livres.";
+        }
         std::vector<uint8_t> buffer(2048u * 512u); // 1 MB at a time
         for (const Entry &entry : entries)
         {

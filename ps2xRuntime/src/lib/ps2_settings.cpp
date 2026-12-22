@@ -110,6 +110,9 @@ namespace ps2x::settings
             // section.key -> the file's own value (or the default) of a setting the environment
             // overrides: save() writes it back, so a variable set for one run does not stick.
             std::map<std::string, std::string> fileValue;
+            // section.key -> the value last read from or written to the file: save() writes only what changed since, so the
+            // launcher and the game can both be open without undoing each other's changes.
+            std::map<std::string, std::string> saved;
             std::vector<CheatGroup> cheats;
             std::shared_ptr<const std::vector<FrameWrite>> frameWrites =
                 std::make_shared<const std::vector<FrameWrite>>();
@@ -313,7 +316,7 @@ namespace ps2x::settings
                                  "Só no Vulkan. 2x e 4x desenham a imagem 2 e 4 vezes maior (detalhe nítido em telas "
                                  "grandes); \"suavizado\" desenha mais amostras por pixel no mesmo tamanho, o que "
                                  "tira o serrilhado. Quanto mais à direita, mais trabalho para a placa de vídeo.",
-                                 Kind::Choice, "1", "PS2X_PGS_SCALE", {"1", "1aa", "2", "2aa", "4"},
+                                 Kind::Choice, "2", "PS2X_PGS_SCALE", {"1", "1aa", "2", "2aa", "4"},
                                  {"1x (nativa)", "1x suavizado", "2x", "2x suavizado", "4x"}, 0, 0, nullptr, false};
                 scale.choiceEnvironment = {"", "1aa", "2", "2aa", "4"};
                 scale.choiceAvailable = {true, kHaveVulkan, kHaveVulkan, kHaveVulkan, kHaveVulkan};
@@ -353,7 +356,7 @@ namespace ps2x::settings
                 // LOCAL PATCH: done by the window's own shader (casSharpen, ps2_runtime.cpp): PCSX2's CAS runs at its
                 // presentation step, which the bridge's picture never goes through, so RRV_PCSX2_GS_CAS did nothing.
                 add({"video", "sharpening", "Sharpening",
-                     "Contrast adaptive sharpening of the finished picture, 0 = off. Applies at once.", Kind::Number, "20",
+                     "Contrast adaptive sharpening of the finished picture, 0 = off. Applies at once.", Kind::Number, "25",
                      nullptr, {}, {}, 0, 100, "Off", true});
                 // LOCAL PATCH: post effects of the window's shader (ps2_runtime.cpp kFilterShader), 0 = off; apply at once.
                 add({"video", "postfx_bloom", "Brilho (bloom)",
@@ -394,6 +397,11 @@ namespace ps2x::settings
                 add({"video", "postfx_lut_strength", "Força da correção de cor",
                      "Quanto da correção de cor entra na imagem.", Kind::Number, "60", "PS2X_POSTFX_LUT_STRENGTH", {}, {}, 0,
                      100, "Off", true});
+                // LOCAL PATCH: gs_pgs.cpp adaptSampling(): at 4x, 4 samples per pixel instead of 16 while a scene is too heavy.
+                add({"video", "adaptive_quality", "Qualidade adaptável em 4x (Vulkan)",
+                     "Em cenas pesadas demais para a placa de vídeo (um portal se abrindo, por exemplo), suaviza menos as bordas "
+                     "por um instante para manter os 60 quadros. O tamanho da imagem não muda.", Kind::Bool, "true",
+                     "PS2X_PGS_ADAPTIVE", {}, {}, 0, 0, nullptr, false});
                 add({"video", "sharp_textures", "Texturas nítidas (Vulkan)",
                      "Usa sempre o nível mais detalhado das texturas (sem mipmaps): mais detalhe à distância em "
                      "resolução alta, pode cintilar um pouco.", Kind::Bool, "false", "PS2X_PGS_SHARP_TEXTURES", {}, {}, 0,
@@ -613,7 +621,7 @@ namespace ps2x::settings
                  "PS2X_STUDIO_INTRO", {}, {}, 0, 0, nullptr, false});
             // Saves: cópias de segurança
             add({"saves", "backups", "Cópias de segurança",
-                 "Ao abrir o jogo, copia os memory cards para saves_backup/ e guarda as mais recentes.",
+                 "Ao abrir o jogo, copia os saves para saves/backups quando mudaram. Guarda as mais recentes e a última de cada dia (14 dias).",
                  Kind::Number, "5", nullptr, {}, {}, 0, 20, "Desligado", false});
             // Controles (teclado): uma lista de teclas por botão
             for (const PadButton &button : padButtons())
@@ -642,27 +650,13 @@ namespace ps2x::settings
         return s_definitions;
     }
 
-    void load(const std::filesystem::path &elfPath)
+    namespace
     {
-        State &s = state();
-        std::lock_guard<std::mutex> lock(s.mutex);
-        if (s.loaded)
-            return;
-        s.loaded = true;
-        std::error_code error;
-        s.elfDirectory = std::filesystem::absolute(elfPath, error).parent_path();
-        const char *choice = std::getenv("PS2X_SETTINGS");
-        if (choice && lower(choice) == "off")
-            s.disabled = true;
-        else if (choice && choice[0] != '\0')
-            s.file = choice;
-        else
-            s.file = s.elfDirectory / "settings.ini";
-
-        std::map<std::string, std::string> fileValues;
-        if (!s.disabled)
+        // Every "section.key" of the file (lower case) and its value.
+        std::map<std::string, std::string> readFile(const std::filesystem::path &file)
         {
-            std::ifstream in(s.file);
+            std::map<std::string, std::string> fileValues;
+            std::ifstream in(file);
             std::string line;
             std::string section;
             while (std::getline(in, line))
@@ -684,7 +678,30 @@ namespace ps2x::settings
                     value = trim(value.substr(0, comment));
                 fileValues[section + "." + lower(trim(line.substr(0, equals)))] = value;
             }
+            return fileValues;
         }
+    }
+
+    void load(const std::filesystem::path &elfPath)
+    {
+        State &s = state();
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (s.loaded)
+            return;
+        s.loaded = true;
+        std::error_code error;
+        s.elfDirectory = std::filesystem::absolute(elfPath, error).parent_path();
+        const char *choice = std::getenv("PS2X_SETTINGS");
+        if (choice && lower(choice) == "off")
+            s.disabled = true;
+        else if (choice && choice[0] != '\0')
+            s.file = choice;
+        else
+            s.file = s.elfDirectory / "settings.ini";
+
+        std::map<std::string, std::string> fileValues;
+        if (!s.disabled)
+            fileValues = readFile(s.file);
 
         for (const Definition &definition : definitions())
         {
@@ -703,20 +720,19 @@ namespace ps2x::settings
                     value = fromEnvironmentValue(definition, env);
                     s.fromEnvironment[key] = true;
                 }
-                else if (inFile != fileValues.end() || std::strcmp(definition.key, "stereo_repair") == 0 ||
-                         std::strcmp(definition.key, "frame_rate") == 0)
+                else
                 {
-                    // (stereo_repair and frame_rate are on by default: their default has to reach the code although the
-                    // file lacks the key.)
-                    const std::string env = environmentValue(definition, value);
-                    if (!env.empty())
-                        setEnvironment(definition.environment, env);
+                    // (The default of a setting the file lacks has to reach the code too.)
+                    const std::string exported = environmentValue(definition, value);
+                    if (!exported.empty())
+                        setEnvironment(definition.environment, exported);
                 }
             }
             s.values[key] = value;
         }
         s.values[keyOf("hacks", "enabled")] = fileValues[keyOf("hacks", "enabled")];
         s.atLoad = s.values;
+        s.saved = s.values;
         loadCheats(s);
         refreshCheats(s);
         std::cerr << "[settings] " << (s.disabled ? std::string("off") : s.file.string()) << ", " << s.cheats.size()
@@ -729,7 +745,18 @@ namespace ps2x::settings
         std::lock_guard<std::mutex> lock(s.mutex);
         if (s.disabled || s.file.empty())
             return false;
-        std::ofstream out(s.file, std::ios::trunc);
+        const std::map<std::string, std::string> inFile = readFile(s.file);
+        const auto valueToWrite = [&](const std::string &key) -> std::string
+        {
+            if (const auto fromFile = s.fileValue.find(key); fromFile != s.fileValue.end())
+                return fromFile->second;
+            const auto now = inFile.find(key);
+            return now != inFile.end() && s.values[key] == s.saved[key] ? now->second : s.values[key];
+        };
+        // Written beside the file and then put in its place, so a crash in the middle never leaves half a file.
+        std::filesystem::path partial = s.file;
+        partial += ".tmp";
+        std::ofstream out(partial, std::ios::trunc);
         if (!out)
             return false;
         out << "; Configurações do jogo, gravadas pelo menu (F1).\n";
@@ -748,13 +775,23 @@ namespace ps2x::settings
                 if (section != definition.section)
                     continue;
                 const std::string key = keyOf(definition.section, definition.key);
-                const auto fromFile = s.fileValue.find(key);
-                out << definition.key << " = " << (fromFile != s.fileValue.end() ? fromFile->second : s.values[key]) << "\n";
+                out << definition.key << " = " << valueToWrite(key) << "\n";
             }
         }
         out << "\n[hacks]\n; grupos de cheats/*.pnach ligados, separados por |\n";
-        out << "enabled = " << s.values[keyOf("hacks", "enabled")] << "\n";
-        return static_cast<bool>(out);
+        out << "enabled = " << valueToWrite(keyOf("hacks", "enabled")) << "\n";
+        out.close();
+        if (!out)
+            return false;
+        std::error_code error;
+        std::filesystem::rename(partial, s.file, error);
+        if (error)
+        {
+            std::fprintf(stderr, "[settings] could not write %s: %s\n", s.file.string().c_str(), error.message().c_str());
+            return false;
+        }
+        s.saved = s.values;
+        return true;
     }
 
     std::filesystem::path filePath()
@@ -796,6 +833,9 @@ namespace ps2x::settings
             if (s.loaded && previous != s.values.end() && previous->second != value)
                 std::fprintf(stderr, "[settings] %s.%s: %s -> %s\n", section, key, previous->second.c_str(), value.c_str());
         }
+        // A setting the environment overrides that the player changes in the menu: the new value goes to the file.
+        if (const auto kept = s.fileValue.find(keyOf(section, key)); kept != s.fileValue.end() && s.values[keyOf(section, key)] != value)
+            kept->second = value;
         s.values[keyOf(section, key)] = value;
         if (std::string(section) == "hacks")
             refreshCheats(s);
@@ -914,6 +954,37 @@ namespace ps2x::settings
         return std::string();
     }
 
+    namespace
+    {
+        // The same files with the same contents.
+        bool sameFolder(const std::filesystem::path &a, const std::filesystem::path &b)
+        {
+            std::error_code error;
+            const auto files = [&](const std::filesystem::path &root)
+            {
+                std::map<std::string, std::filesystem::path> out;
+                for (const auto &entry : std::filesystem::recursive_directory_iterator(root, error))
+                    if (entry.is_regular_file(error))
+                        out[entry.path().lexically_relative(root).generic_string()] = entry.path();
+                return out;
+            };
+            const auto left = files(a), right = files(b);
+            if (left.size() != right.size())
+                return false;
+            for (const auto &[name, path] : left)
+            {
+                const auto other = right.find(name);
+                if (other == right.end() || std::filesystem::file_size(path, error) != std::filesystem::file_size(other->second, error))
+                    return false;
+                std::ifstream x(path, std::ios::binary), y(other->second, std::ios::binary);
+                if (!std::equal(std::istreambuf_iterator<char>(x), std::istreambuf_iterator<char>(), std::istreambuf_iterator<char>(y),
+                                std::istreambuf_iterator<char>()))
+                    return false;
+            }
+            return true;
+        }
+    }
+
     void backupMemoryCards(const std::filesystem::path &mcRoot, int keep)
     {
         if (keep <= 0)
@@ -934,6 +1005,21 @@ namespace ps2x::settings
             (void)s;
             backups = mcRoot.parent_path() / "backups"; // saves/backups next to the memory card folders
         }
+        std::vector<std::filesystem::path> copies;
+        const auto listCopies = [&]()
+        {
+            copies.clear();
+            std::error_code listError;
+            for (const auto &entry : std::filesystem::directory_iterator(backups, listError))
+                if (entry.is_directory())
+                    copies.push_back(entry.path());
+            std::sort(copies.begin(), copies.end()); // the names sort by date
+        };
+        // Nothing changed since the newest copy: no new one, so opening the game many times does not push the old ones out.
+        listCopies();
+        if (!copies.empty() && std::all_of(cards.begin(), cards.end(), [&](const std::filesystem::path &card)
+                                           { return sameFolder(card, copies.back() / card.filename()); }))
+            return;
         char stamp[32];
         const std::time_t now = std::time(nullptr);
         std::tm local{};
@@ -953,18 +1039,18 @@ namespace ps2x::settings
             if (error)
                 std::cerr << "[settings] backup of " << card.string() << " failed: " << error.message() << std::endl;
         }
-        // Keep the newest copies (the names sort by date).
-        std::vector<std::filesystem::path> copies;
-        for (const auto &entry : std::filesystem::directory_iterator(backups, error))
+        // Kept: the newest `keep` copies, and the last one of each of the 14 latest days with one.
+        listCopies();
+        std::vector<std::string> days;
+        size_t newest = 0;
+        for (auto it = copies.rbegin(); it != copies.rend(); ++it, ++newest)
         {
-            if (entry.is_directory())
-                copies.push_back(entry.path());
-        }
-        std::sort(copies.begin(), copies.end());
-        while (copies.size() > static_cast<size_t>(keep))
-        {
-            std::filesystem::remove_all(copies.front(), error);
-            copies.erase(copies.begin());
+            const std::string day = it->filename().string().substr(0, 8);
+            const bool lastOfDay = std::find(days.begin(), days.end(), day) == days.end();
+            if (lastOfDay)
+                days.push_back(day);
+            if (newest >= static_cast<size_t>(keep) && !(lastOfDay && days.size() <= 14))
+                std::filesystem::remove_all(*it, error);
         }
         std::cerr << "[settings] memory cards copied to " << (backups / stamp).string() << std::endl;
     }

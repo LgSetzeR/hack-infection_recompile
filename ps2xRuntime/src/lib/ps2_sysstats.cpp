@@ -930,6 +930,11 @@ namespace ps2x::sysstats
     {
         SetUnhandledExceptionFilter(reportCrash);
     }
+
+    void crashNow()
+    {
+        RaiseException(0xE0505332u, EXCEPTION_NONCONTINUABLE, 0, nullptr); // reaches reportCrash: call stack and minidump
+    }
 }
 #else
 namespace ps2x::sysstats
@@ -941,6 +946,7 @@ namespace ps2x::sysstats
     void raiseCurrentThreadPriority(const char *) {}
     void startAsyncStderr() {}
     void installCrashReporter() {}
+    void crashNow() {}
     void noteFrameShown() {}
     std::string symbolName(unsigned long long) { return std::string(); }
 }

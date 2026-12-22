@@ -1506,6 +1506,8 @@ static uint32_t FpsTargetSetting()
     return s_target;
 }
 
+std::atomic<int> g_ps2ExitCode{0}; // LOCAL PATCH: what main() ends with; 2 = the game stopped because of an error
+
 // LOCAL PATCH: the light source for the sun rays (settings video.postfx_sunrays), found once per picture here instead of
 // by every pixel of the window shader (that was 48 texture reads per pixel, a large part of the effects' cost at 1080p and
 // above): the centroid of the very bright parts of an 8 x 6 grid of 4 x 4-pixel averages. x, y in picture coordinates
@@ -1555,7 +1557,7 @@ struct WindowSplit
         double sum = 0.0, worst = 0.0;
         double since = 0.0; // the worst one since the last picture (PS2X_GAP_LOG)
         void add(double ms) { sum += ms; worst = std::max(worst, ms); since = std::max(since, ms); }
-    } take, upload, draw, swap;
+    } take, upload, draw, swap, age; // age: from the picture's VSync to the window taking it
     uint32_t loops = 0;
     uint64_t pictures = 0; // ever
     bool photo = false;    // PS2X_LIVE saved the window since the last picture
@@ -1589,9 +1591,10 @@ struct WindowSplit
         const auto at = [this](double q) { return gaps.empty() ? 0.0f : gaps[std::min(gaps.size() - 1, size_t(q * gaps.size()))]; };
         const auto over = std::count_if(gaps.begin(), gaps.end(), [](float g) { return g > 25.0f; });
         std::fprintf(stderr, "[window-split] %.1f pictures/s (gap ms p50 %.1f p95 %.1f p99 %.1f max %.1f, %d over 25) | %.1f loops/s | "
-                             "ms avg/max: take %.2f/%.1f upload %.2f/%.1f draw %.2f/%.1f swap %.2f/%.1f\n",
+                             "ms avg/max: take %.2f/%.1f upload %.2f/%.1f draw %.2f/%.1f swap %.2f/%.1f | picture age %.1f/%.1f\n",
                      gaps.size() / seconds, at(0.5), at(0.95), at(0.99), gaps.empty() ? 0.0f : gaps.back(), int(over), loops / seconds,
-                     take.sum / loops, take.worst, upload.sum / loops, upload.worst, draw.sum / loops, draw.worst, swap.sum / loops, swap.worst);
+                     take.sum / loops, take.worst, upload.sum / loops, upload.worst, draw.sum / loops, draw.worst, swap.sum / loops, swap.worst,
+                     gaps.empty() ? 0.0 : age.sum / gaps.size(), age.worst);
         const auto keep = lastPicture;
         const uint64_t keepPictures = pictures;
         *this = WindowSplit{};
@@ -1659,6 +1662,7 @@ static void UploadVulkanFrame(Texture2D &tex, uint64_t currentTick, uint32_t &ou
         s_height = height;
         DumpPresentedFrame(currentTick, pixels, width, height, width * 4u, 0u);
         s_windowSplit.picture();
+        s_windowSplit.age.add(ps2x::pgs::takenFrameAgeMs());
         s_windowSplit.upload.add(WindowSplit::ms(takeEnd, WindowSplit::clock::now()));
     }
     outWidth = s_width != 0u ? s_width : FB_WIDTH;
@@ -5023,10 +5027,14 @@ void PS2Runtime::run()
         catch (const std::exception &e)
         {
             std::cerr << "Error during program execution: " << e.what() << std::endl;
+            if (!isStopRequested())
+                g_ps2ExitCode.store(2);
         }
         catch (...)
         {
             std::cerr << "Error during program execution: unknown exception" << std::endl;
+            if (!isStopRequested())
+                g_ps2ExitCode.store(2);
         }
         gameThreadFinished.store(true, std::memory_order_release); });
 

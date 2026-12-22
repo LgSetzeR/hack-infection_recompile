@@ -40,6 +40,7 @@
 
 int dothackSubtitleCodepoint(int index); // dothack_subtitles.cpp
 uint32_t dothackSubtitleTranslate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t p);
+std::string dothackPlayerName(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, bool user);
 
 namespace
 {
@@ -268,6 +269,7 @@ namespace
         int16_t idx;
         int16_t x;   // page pixels from the row's left edge
         uint8_t row;
+        bool literal = false; // drawn as the sign it is, although translated text uses the sign for an accented letter
     };
 
     // Same parsing as ccKanji::Extract (after ccGetExtendedCode 0x15D390).
@@ -325,7 +327,8 @@ namespace
             }
             if (row * ft.rowHeight >= 128)
                 break;
-            out.push_back({int16_t(idx), int16_t(x), uint8_t(row)});
+            // Type 3 is the name entry: its letter grid and the names being typed, never translated text.
+            out.push_back({int16_t(idx), int16_t(x), uint8_t(row), type == 3});
             int16_t trim = 0;
             if (!fixedWidth(type))
                 std::memcpy(&trim, rdram + ft.trims + idx * 2, 2);
@@ -338,6 +341,22 @@ namespace
             }
         }
         return out;
+    }
+
+    // The player's name in a text: a sign in it (~ { } $ ...) is what the player typed.
+    void markPlayerName(std::vector<PlacedGlyph> &glyphs, const std::string &name)
+    {
+        if (name.size() < 2 || name.find_first_of("`\\{}^~<_|[]=$") == std::string::npos)
+            return;
+        for (size_t at = 0; at + name.size() <= glyphs.size(); at++)
+        {
+            size_t n = 0;
+            while (n < name.size() && glyphs[at + n].idx == int16_t(uint8_t(name[n]) - 0x20))
+                n++;
+            if (n == name.size())
+                for (size_t i = 0; i < n; i++)
+                    glyphs[at + i].literal = true;
+        }
     }
 
     // Max over a window (radius r) along x or y, in place.
@@ -418,13 +437,20 @@ namespace
             {
                 if (g.idx == 0)
                     continue; // space
-                const float exact = font.advance[type][g.idx];
+                const int cp = g.literal ? 0x20 + g.idx : dothackSubtitleCodepoint(g.idx);
+                float exact = font.advance[type][g.idx];
+                if (g.literal)
+                {
+                    int adv = 0, lsb = 0;
+                    stbtt_GetCodepointHMetrics(&font.info, cp, &adv, &lsb);
+                    exact = adv * (ft.cap / font.unitsCap) * font.xscale;
+                }
                 const float slot = fixedWidth(type) ? float(ft.cell)
                                              : float(std::clamp(int(std::lround(exact)), 2, ft.cell + ft.cell / 4));
                 const float penX = (g.x + (slot - exact) * 0.5f) * S - x0;
                 const int ix = int(std::floor(penX));
                 const int phase = std::clamp(int((penX - ix) * 4.0f), 0, 3);
-                auto bm = font.glyph(type, dothackSubtitleCodepoint(g.idx), phase);
+                auto bm = font.glyph(type, cp, phase);
                 const int ox = ix + bm->x0, oy = int(std::lround(ft.baseline * S)) + bm->y0;
                 for (int y = std::max(0, -oy); y < bm->h && oy + y < bh; y++)
                     for (int x = std::max(0, -ox); x < bm->w && ox + x < lw; x++)
@@ -527,6 +553,7 @@ namespace
                 {
                     mine.push_back(g);
                     key.append(reinterpret_cast<const char *>(&g.idx), 2).append(reinterpret_cast<const char *>(&g.x), 2);
+                    key += g.literal ? 'l' : ' ';
                 }
             if (mine.empty())
                 continue;
@@ -680,7 +707,11 @@ namespace
         SpaceOverride spaces = widenColumnSpaces(rdram, text, type);
         std::vector<PlacedGlyph> glyphs;
         if (g_font && type >= 0 && type < kFontTypes)
+        {
             glyphs = layout(text, type, rdram);
+            markPlayerName(glyphs, dothackPlayerName(rdram, ctx, runtime, false));
+            markPlayerName(glyphs, dothackPlayerName(rdram, ctx, runtime, true));
+        }
 #endif
         // Run it to its return: the page is hashed right after, so it must be complete.
         runtime->eeScheduler().holdCheckpoints(true);

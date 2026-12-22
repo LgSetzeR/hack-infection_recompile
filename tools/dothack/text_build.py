@@ -171,6 +171,21 @@ def main(work, language, out_path, report=False):
         entries.append('B%s\t%s' % (mid, '\t'.join(pt)))
         for e, p in zip(en, pt):
             line_map.setdefault(e, set()).add(p)
+    # Tables of 16-letter cells in one line ("Physical:       Magical:        ..."): each cell alone too, as the game copies it.
+    cells = {}
+    for e, ps in line_map.items():
+        p = next(iter(ps))
+        if len(ps) != 1 or len(e) < 32 or len(e) % 16 or len(p) != len(e) or '\\' in e or '\\' in p or '#' in e:
+            continue
+        if any(len(s) != 16 or s != s.lstrip() for s in (e[i:i + 16] for i in range(0, len(e), 16))):
+            continue
+        for i in range(0, len(e), 16):
+            for a, b in ((e[i:i + 16], p[i:i + 16]), (e[i:i + 16].rstrip(), p[i:i + 16].rstrip())):
+                if len(a) > 1:
+                    cells.setdefault(a, set()).add(b)
+    for a, bs in cells.items():
+        if len(bs) == 1 and a not in line_map:
+            line_map[a] = bs
     for e, ps in line_map.items():
         if len(ps) == 1 and len(e) > 1 and next(iter(ps)) != e:
             entries.append('L%016x\t%s' % (fnv(raw(e)), next(iter(ps))))

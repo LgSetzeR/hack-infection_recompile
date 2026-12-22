@@ -30,6 +30,7 @@
 #include <wrl.h>
 
 #include "WebView2.h"
+#include "../launcher/webview_job.h"
 // WebView2EnvironmentOptions.h does not compile with clang-cl; the default options (nullptr) are what the menu uses.
 #endif
 
@@ -50,6 +51,23 @@ namespace ps2x::ingame
             Ready,
             Failed,
         };
+
+        // The environment this program was started with. ps2x::settings::load() puts the options in PS2X_* variables, and a
+        // variable wins over settings.ini: a restarted game that inherited them would keep the old options and never save
+        // the new ones.
+        const std::wstring g_startEnvironment = []()
+        {
+            std::wstring out;
+            if (wchar_t *block = GetEnvironmentStringsW())
+            {
+                const wchar_t *end = block;
+                while (*end)
+                    end += wcslen(end) + 1;
+                out.assign(static_cast<const wchar_t *>(block), end + 1);
+                FreeEnvironmentStringsW(block);
+            }
+            return out;
+        }();
 
         State g_state = State::Idle;
         bool g_open = false;
@@ -302,6 +320,7 @@ namespace ps2x::ingame
                                               }
                                               g_controller = controller;
                                               g_controller->get_CoreWebView2(&g_view);
+                                              endBrowserWithProgram(g_view.Get());
                                               g_controller->put_IsVisible(FALSE);
                                               ComPtr<ICoreWebView2Controller2> controller2;
                                               if (SUCCEEDED(g_controller.As(&controller2)))
@@ -444,16 +463,25 @@ namespace ps2x::ingame
 
     bool relaunchGame()
     {
-        // The same program, command line and folder; the environment is inherited.
+        // The same program, command line and folder, with the environment this one started with; the log goes on in the same
+        // file (the launcher's logs/ultimo_jogo.log).
         std::wstring command = GetCommandLineW();
         wchar_t exe[MAX_PATH] = {};
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         STARTUPINFOW si{};
         si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        for (HANDLE handle : {si.hStdOutput, si.hStdError})
+            if (handle && handle != INVALID_HANDLE_VALUE)
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
         PROCESS_INFORMATION pi{};
+        std::wstring environment = g_startEnvironment;
         std::error_code ec;
         const std::wstring folder = fs::current_path(ec).wstring();
-        if (!CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr, folder.c_str(), &si, &pi))
+        if (!CreateProcessW(exe, command.data(), nullptr, nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT,
+                            environment.empty() ? nullptr : environment.data(), folder.c_str(), &si, &pi))
         {
             std::fprintf(stderr, "[menu] restart failed (Windows error %lu)\n", GetLastError());
             return false;

@@ -23,6 +23,9 @@ namespace ps2x::sysstats
     void startAsyncStderr();
     // Windows: on a crash, prints the crashing thread and its call stack to stderr and writes captures/crash_<time>.dmp.
     void installCrashReporter();
+    // Ends the program through the crash reporter (call stack and minidump), for std::terminate. Does nothing where there is
+    // no crash reporter.
+    void crashNow();
     // PS2X_HITCH_LOG=1: call once per frame shown. When no frame has been shown for 60 ms in a stage, prints the call stack
     // of the game, VIF1/VU1 and GS threads ("[hitch]" lines), to show what a slow frame is waiting for.
     void noteFrameShown();

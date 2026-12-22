@@ -90,7 +90,8 @@ namespace ps2x::pgs
             uint32_t height = 0;
             VkFormat format = VK_FORMAT_UNDEFINED;
             bool field = false;
-            bool pending = false;
+            std::atomic<bool> pending{false}; // from the copy's submit until its picture was handed over
+            uint64_t born = 0; // when its VSync came (nanoseconds)
         };
 
         // LOCAL PATCH: the privileged registers as they were when a VSync was queued (the GS thread runs behind).
@@ -130,6 +131,7 @@ namespace ps2x::pgs
             IgnoreSignals signals;
             GSRegisters *regs = nullptr;
             uint32_t scanoutShift = 0;
+            bool adaptive = false; // adaptSampling() may change the samples per pixel
             uint32_t field = 0;
             Readback ring[3];
             uint32_t next = 0;
@@ -144,6 +146,13 @@ namespace ps2x::pgs
             uint32_t frameHeight = 0;
             bool frameField = false;
             bool frameFresh = false;
+            uint64_t frameBorn = 0;
+            // LOCAL PATCH: the thread that waits for each picture's copy and hands it to the window at once. The GS thread
+            // looked for it only at its next VSync: a whole frame late (PS2X_PGS_FAST_PICTURE=0 brings that back).
+            std::mutex landMutex;
+            std::condition_variable landWork;
+            std::vector<uint32_t> landing; // ring slots, oldest first
+            bool lander = false;
             // LOCAL PATCH: the Z buffer read for the window's ambient occlusion, in flight (readDepthLocked).
             struct DepthRead
             {
@@ -227,9 +236,24 @@ namespace ps2x::pgs
             {
                 std::fprintf(stderr, "[pgs] %s: the Vulkan renderer is unavailable, using the software renderer\n", why);
                 g_started.store(0);
+#if defined(_WIN32)
+                // LOCAL PATCH: the player is told why the game is slow (PS2X_NO_DIALOGS=1 for automatic tests).
+                if (!std::getenv("PS2X_NO_DIALOGS"))
+                {
+                    const bool english = ps2x::settings::get("interface", "language") == "en";
+                    std::wstring text = english ? L"The graphics card could not start in Vulkan mode, so the game will run in a compatibility mode that is much slower and has no HD graphics.\n\n"
+                                                  L"What usually fixes it: update the graphics driver (NVIDIA, AMD or Intel), then open the game again. The card must support Vulkan 1.3.\n\nTechnical detail: "
+                                                : L"A placa de vídeo não iniciou no modo Vulkan, então o jogo vai rodar num modo de compatibilidade, muito mais lento e sem os gráficos HD.\n\n"
+                                                  L"O que costuma resolver: atualizar o driver da placa de vídeo (NVIDIA, AMD ou Intel) e abrir o jogo de novo. A placa precisa aceitar Vulkan 1.3.\n\nDetalhe técnico: ";
+                    for (const char *c = why; *c; ++c)
+                        text += static_cast<wchar_t>(*c);
+                    std::thread([text]() { MessageBoxW(nullptr, text.c_str(), L".hack//INFECTION", MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST); }).detach();
+                }
+#endif
                 return false;
             };
-            if (!Context::init_loader(nullptr))
+            // PS2X_PGS_FAIL=1 (test aid): as on a PC without Vulkan.
+            if (std::getenv("PS2X_PGS_FAIL") || !Context::init_loader(nullptr))
                 return fail("Vulkan loader init failed");
             s.context.set_num_thread_indices(1);
             if (!s.context.init_instance_and_device(nullptr, 0, nullptr, 0,
@@ -246,6 +270,14 @@ namespace ps2x::pgs
             options.super_sampling = quality.samples;
             options.super_sampled_textures = true;
             s.scanoutShift = quality.scanoutShift;
+#ifdef PS2X_PGS_TEXTURE_UPSCALE_PATCH
+            {
+                const char *adaptive = std::getenv("PS2X_PGS_ADAPTIVE");
+                const bool on = adaptive ? adaptive[0] != '0' && std::strcmp(adaptive, "false") != 0 : ps2x::settings::getBool("video", "adaptive_quality");
+                s.adaptive = on && quality.samples == SuperSampling::X16;
+                options.light_sampling = s.adaptive;
+            }
+#endif
             // LOCAL PATCH: settings game.hd_textures: the remastered textures from texturas_hd (next to the game folder, or
             // inside it) unless PS2X_HD_TEXTURES already names a folder (the renderer reads it when textures come in).
             if (!std::getenv("PS2X_HD_TEXTURES") && ps2x::settings::getBool("game", "hd_textures"))
@@ -470,18 +502,57 @@ namespace ps2x::pgs
                 s.frameHeight = slot.height;
                 s.frameField = slot.field;
                 s.frameFresh = true;
+                s.frameBorn = slot.born;
             }
             s.frameReady.notify_one();
-            slot.pending = false;
-            slot.image.reset();
-            slot.fence.reset();
+            slot.pending = false; // the image and the fence go when the slot is used again (GS thread)
+        }
+
+        bool fastPicture()
+        {
+            static const bool s_on = []() { const char *v = std::getenv("PS2X_PGS_FAST_PICTURE"); return !(v && v[0] == '0'); }();
+            return s_on;
+        }
+
+        // Only this thread touches a pending slot; it only waits for the fence and reads mapped memory.
+        void landLater(State &s, uint32_t index)
+        {
+            {
+                std::lock_guard<std::mutex> lock(s.landMutex);
+                s.landing.push_back(index);
+            }
+            s.landWork.notify_one();
+            if (s.lander)
+                return;
+            s.lander = true;
+            std::thread([&s]()
+            {
+                for (;;)
+                {
+                    std::unique_lock<std::mutex> lock(s.landMutex);
+                    s.landWork.wait(lock, [&s]() { return !s.landing.empty(); });
+                    Readback &slot = s.ring[s.landing.front()];
+                    s.landing.erase(s.landing.begin());
+                    lock.unlock();
+                    slot.fence->wait();
+                    consumeLocked(s, slot);
+                }
+            }).detach();
+        }
+
+        void waitLanded(State &s)
+        {
+            if (fastPicture())
+                for (Readback &slot : s.ring)
+                    for (int i = 0; slot.pending && i < 5000; ++i)
+                        std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
 
         // Copies the scanout to a host buffer and takes whichever earlier copy has landed,
         // without waiting: a copy still in flight two swaps later drops this frame instead.
-        void readbackLocked(State &s, const ScanoutResult &result, bool field)
+        void readbackLocked(State &s, const ScanoutResult &result, bool field, uint64_t born)
         {
-            for (uint32_t k = 1; k <= 2; ++k)
+            for (uint32_t k = 1; k <= 2 && !fastPicture(); ++k)
             {
                 Readback &older = s.ring[(s.next + k) % 3u];
                 if (older.pending && older.fence && older.fence->wait_timeout(0))
@@ -490,11 +561,12 @@ namespace ps2x::pgs
             Readback &slot = s.ring[s.next];
             if (slot.pending)
             {
-                if (slot.fence && slot.fence->wait_timeout(0))
+                if (!fastPicture() && slot.fence && slot.fence->wait_timeout(0))
                     consumeLocked(s, slot);
                 else
                     return;
             }
+            slot.born = born;
             const uint32_t width = result.image->get_width();
             const uint32_t height = result.image->get_height();
             if (!slot.buffer || slot.width != width || slot.height != height)
@@ -522,6 +594,8 @@ namespace ps2x::pgs
             slot.fence = std::move(fence);
             slot.image = result.image;
             slot.pending = true;
+            if (fastPicture())
+                landLater(s, s.next);
             s.next = (s.next + 1u) % 3u;
         }
     }
@@ -838,7 +912,62 @@ namespace ps2x::pgs
         s.gs.gif_transfer(path, data, sizeBytes & ~15u);
     }
 
-    namespace { uint64_t nowNs(); }
+    // LOCAL PATCH: video.adaptive_quality. At 4x every pixel has 16 samples; a portal opening fills the screen with see-through
+    // layers and the GPU needs 22 ms for a frame. For such moments: 4 samples per pixel (the picture keeps its size, edges
+    // are less smooth), and back once 16 would fit again. The switch costs the GPU about a millisecond and waits for nothing.
+    // PS2X_PGS_ADAPTIVE=0 turns it off, =flip switches every 40 VSyncs (test).
+    static void adaptSampling(State &s)
+    {
+#ifdef PS2X_PGS_TEXTURE_UPSCALE_PATCH
+        if (!s.adaptive)
+            return;
+        static const bool s_flip = []() { const char *v = std::getenv("PS2X_PGS_ADAPTIVE"); return v && std::strcmp(v, "flip") == 0; }();
+        static bool s_started = false, s_light = false;
+        static double s_last = 0.0, s_window[4] = {};
+        static uint32_t s_n = 0, s_since = 0, s_calm = 0, s_hold = 20;
+        if (!s_started)
+        {
+            s_started = true;
+            s.gs.set_shading_timestamps(true);
+        }
+        const double total = s.gs.get_accumulated_timestamps(TimestampType::Shading) * 1000.0;
+        s_window[s_n++ % 4u] = total - s_last; // known a frame or two late, some of them two at a time: averaged over 4
+        s_last = total;
+        ++s_since;
+        const double ms = (s_window[0] + s_window[1] + s_window[2] + s_window[3]) / 4.0;
+        constexpr double kTooHeavy = 11.0; // shading; the rest of a frame needs about 3 ms of the 16.7
+        constexpr double kLightCost = 0.4; // 4 samples against 16, measured on heavy scenes
+        bool light = s_light;
+        if (s_flip)
+            light = (s_n / 40u) & 1u;
+        else if (!s_light)
+        {
+            if (ms > kTooHeavy && s_since >= 4u)
+            {
+                light = true;
+                // Back at 16 and too heavy again soon: stay longer this time (up to 10 s).
+                s_hold = s_since < 300u ? std::min(s_hold * 2u, 600u) : 20u;
+            }
+        }
+        else
+        {
+            s_calm = ms < 8.5 * kLightCost ? s_calm + 1u : 0u;
+            light = !(s_since >= s_hold && s_calm >= 8u);
+        }
+        if (light == s_light || !s.gs.set_light_sampling(light))
+            return;
+        s_light = light;
+        static uint32_t s_logged = 0;
+        if (s_logged++ < 200u)
+            std::fprintf(stderr, "[pgs] adaptive quality: %s samples per pixel (shading %.1f ms) after %u VSyncs\n", light ? "4" : "16", ms, s_since);
+        s_since = 0;
+        s_calm = 0;
+#else
+        (void)s;
+#endif
+    }
+
+    namespace { uint64_t nowNs(); std::atomic<uint64_t> g_takenBorn{0}; }
     static void vsyncLocked(State &s, const Priv &priv)
     {
         if (!startLocked(s))
@@ -878,6 +1007,7 @@ namespace ps2x::pgs
         info.skip_deinterlace = field;
         const uint64_t tSync = nowNs(); // (PS2X_GAP_LOG)
         const ScanoutResult result = s.gs.vsync(info);
+        adaptSampling(s);
         const uint64_t tScan = nowNs();
         static const bool s_trace = std::getenv("PS2X_PGS_TRACE") != nullptr;
         static uint32_t s_swaps = 0;
@@ -894,16 +1024,20 @@ namespace ps2x::pgs
                          result.mode_width, result.mode_height);
         }
         if (result.image)
-            readbackLocked(s, result, field);
+            readbackLocked(s, result, field, tStart);
         // PS2X_GS_REPLAY_DUMP=<dir>: every 30th picture of a replay as <vsync>.ppm (waits for it: same file, same picture).
         static const char *s_dump = std::getenv("PS2X_GS_REPLAY_DUMP");
         if (s_dump && result.image && priv.vsyncTick % 30u == 0u)
         {
             Readback &slot = s.ring[(s.next + 2u) % 3u];
-            if (slot.pending && slot.fence)
+            if (slot.fence)
             {
-                slot.fence->wait();
-                consumeLocked(s, slot);
+                waitLanded(s);
+                if (slot.pending)
+                {
+                    slot.fence->wait();
+                    consumeLocked(s, slot);
+                }
                 std::lock_guard<std::mutex> lock(s.frameMutex);
                 if (FILE *f = std::fopen((std::string(s_dump) + "/" + std::to_string(priv.vsyncTick) + ".ppm").c_str(), "wb"))
                 {
@@ -1415,7 +1549,14 @@ namespace ps2x::pgs
         height = s.frameHeight;
         field = s.frameField;
         s.frameFresh = false;
+        g_takenBorn.store(s.frameBorn, std::memory_order_relaxed);
         return true;
+    }
+
+    double takenFrameAgeMs()
+    {
+        const uint64_t born = g_takenBorn.load(std::memory_order_relaxed);
+        return born ? (nowNs() - born) / 1e6 : 0.0;
     }
 
     void waitFrame(double ms)
@@ -1467,6 +1608,7 @@ namespace ps2x::pgs
         std::lock_guard<std::mutex> lock(s.mutex);
         if (s.started)
         {
+            waitLanded(s);
             s.device.wait_idle();
             savePipelineCacheLocked(s, true);
         }

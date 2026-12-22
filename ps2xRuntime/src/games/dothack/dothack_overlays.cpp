@@ -43,6 +43,7 @@ float ps2xWidescreenFactor(); // ps2_runtime.cpp
 extern std::atomic<int64_t> g_ps2GuestIdleAt;
 extern std::atomic<uint64_t> g_ps2GuestIdleNs; // ps2_runtime.cpp: the game's idle loop
 
+void dothackSubtitlesOverlay(PS2Runtime &runtime); // dothack_subtitles.cpp
 namespace
 {
     constexpr uint32_t kOverlayBase = 0x00400800u;
@@ -291,6 +292,7 @@ namespace
             g_ps2Vu1RecordArmed.store(true); // LOCAL DEBUG arm
             if (logic30Enabled())
                 installLogic30Hooks(runtime);
+            dothackSubtitlesOverlay(runtime); // the party's speech
             break;
         case 2:
             ps2xRegisterOverlay_demo(runtime);

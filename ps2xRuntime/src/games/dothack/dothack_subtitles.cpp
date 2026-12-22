@@ -25,6 +25,10 @@
 //
 // PS2X_DOTHACK_SUBTITLE_FILE=<file> picks the table. PS2X_DOTHACK_TEXT_DUMP=<file> appends every message shown that
 // has no translation (hash and text) to <file>, once each, to find what is left.
+//
+// Text with the player's name: the game replaces #0 (character) and #1 (user) in a message before showing it. What it
+// shows is looked up again with the names turned back into those codes, and the names put into the translation.
+// The party's speech is replaced from a template (ccAI::ChatMessageModify, also #a and #b): its template is translated.
 #include "game_overrides.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -32,11 +36,14 @@
 #include "runtime/ee_scheduler.h"
 #include <ps2_recompiled_functions.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -50,6 +57,10 @@ extern "C" __declspec(dllimport) unsigned long __stdcall GetModuleFileNameW(void
 #endif
 
 extern uint32_t g_ps2GuestHeapEndOverride;
+namespace ps2x::pgs
+{
+    bool active();
+}
 
 namespace dothack_subs
 {
@@ -65,8 +76,21 @@ namespace dothack_subs
 
     std::unique_ptr<Table> g_table;
     std::mutex g_lock;
+    // The copies in guest memory, in a ring: new ones take the place of the oldest, but never of one shown in the last two
+    // minutes (the game keeps pointers to the text on screen).
+    struct Placed
+    {
+        uint64_t key;
+        uint32_t end;
+        std::chrono::steady_clock::time_point used;
+    };
+    std::map<uint32_t, Placed> g_copies;             // guest address -> what is there
     std::unordered_map<uint64_t, uint32_t> g_placed; // source hash -> guest address of the copy
     uint32_t g_next = kArenaBase;
+    constexpr auto kKeepCopy = std::chrono::seconds(120);
+    // The game's own letters are on screen (no Vulkan or HD text off): they have no accents, so the copies get plain letters.
+    bool g_plain = false;
+    std::string g_language; // of the table in use
     std::string g_dumpPath;
     std::unordered_set<uint64_t> g_dumped;
     int g_codepoint[0x60] = {};
@@ -105,10 +129,11 @@ namespace dothack_subs
     {
         uint32_t cp;
         char sign;
+        char plain; // without the accent
     };
     const Accent kAccents[] = {
-        {0xE1, '`'}, {0xE9, '\\'}, {0xED, '{'}, {0xF3, '}'}, {0xFA, '^'}, {0xE2, '~'}, {0xEA, '<'},
-        {0xF4, '_'}, {0xE3, '|'}, {0xF5, '['}, {0xE7, ']'}, {0xE0, '='}, {0xC9, '$'},
+        {0xE1, '`', 'a'}, {0xE9, '\\', 'e'}, {0xED, '{', 'i'}, {0xF3, '}', 'o'}, {0xFA, '^', 'u'}, {0xE2, '~', 'a'}, {0xEA, '<', 'e'},
+        {0xF4, '_', 'o'}, {0xE3, '|', 'a'}, {0xF5, '[', 'o'}, {0xE7, ']', 'c'}, {0xE0, '=', 'a'}, {0xC9, '$', 'E'},
     };
 
     uint64_t fnv(const uint8_t *p, size_t n)
@@ -256,6 +281,7 @@ namespace dothack_subs
                 table->messages[h] = std::move(lines);
             }
         }
+        g_language = language;
         std::fprintf(stderr, "[subs] %s: %zu messages, %zu lines from %s\n", language.c_str(), table->messages.size(),
                      table->lines.size(), path.string().c_str());
         g_table = std::move(table);
@@ -295,31 +321,69 @@ namespace dothack_subs
 
     uint32_t place(uint64_t key, const std::vector<std::string> &lines)
     {
+        const auto now = std::chrono::steady_clock::now();
+        {
+            static const bool s_hdTextOff = []() { const char *v = std::getenv("PS2X_HD_TEXT"); return v && v[0] == '0'; }();
+            const bool plain = s_hdTextOff || !ps2x::pgs::active();
+            if (plain != g_plain) // the renderer only tells once it has started
+            {
+                g_plain = plain;
+                g_placed.clear();
+            }
+        }
         auto it = g_placed.find(key);
         if (it != g_placed.end())
+        {
+            if (auto copy = g_copies.find(it->second); copy != g_copies.end())
+                copy->second.used = now;
             return it->second;
+        }
         size_t bytes = 2;
         for (const std::string &l : lines)
             bytes += l.size() + 1;
         bytes = (bytes + 15) & ~size_t(15);
         if (bytes > kArenaSize)
             return 0;
-        if (g_next + bytes > kArenaEnd)
+        uint32_t at = 0;
+        for (int laps = 0; !at && laps < 2;)
         {
-            // Full: start over. Anything still holding an old copy now reads newer text (only seen after a long session
-            // with many different messages).
-            std::fprintf(stderr, "[subs] translation memory full: reused\n");
-            g_placed.clear();
-            g_next = kArenaBase;
+            if (g_next + bytes > kArenaEnd)
+            {
+                g_next = kArenaBase;
+                ++laps;
+                continue;
+            }
+            // The first copy in the way that is still in use: go on after it.
+            uint32_t busyEnd = 0;
+            for (auto c = g_copies.lower_bound(g_next); c != g_copies.end() && c->first < g_next + bytes; ++c)
+                if (now - c->second.used < kKeepCopy)
+                    busyEnd = c->second.end;
+            if (busyEnd)
+                g_next = busyEnd;
+            else
+                at = g_next;
         }
-        const uint32_t at = g_next;
-        g_next += uint32_t(bytes);
+        if (!at)
+            return 0; // all of it in use (never seen): this text stays in English
+        for (auto c = g_copies.lower_bound(at); c != g_copies.end() && c->first < at + bytes;)
+        {
+            if (auto k = g_placed.find(c->second.key); k != g_placed.end() && k->second == c->first)
+                g_placed.erase(k);
+            c = g_copies.erase(c);
+        }
+        g_next = at + uint32_t(bytes);
+        g_copies[at] = Placed{key, g_next, now};
         uint8_t *dst = g_rdram + at;
         std::memset(dst, 0, bytes);
         size_t o = 0;
         for (const std::string &l : lines)
         {
             std::memcpy(dst + o, l.data(), l.size());
+            if (g_plain)
+                for (size_t i = 0; i < l.size(); i++)
+                    for (const Accent &a : kAccents)
+                        if (dst[o + i] == uint8_t(a.sign))
+                            dst[o + i] = uint8_t(a.plain);
             o += l.size() + 1;
         }
         g_placed.emplace(key, at);
@@ -329,6 +393,104 @@ namespace dothack_subs
 
 namespace dothack_subs
 {
+    // The player's names: the save's data (its address is in a global of the game's program, $gp - 0x7118) starts with the
+    // character's name, and the user's is at +0x18.
+    std::string playerName(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t offset)
+    {
+        const uint32_t save = READ32(GPR_U32(ctx, 28) - 0x7118u);
+        if (save < 0x00100000u || save >= 0x01FF0000u)
+            return {};
+        std::string name;
+        for (uint32_t i = 0; i < 20; i++)
+        {
+            const uint8_t c = peek(rdram, ctx, runtime, save + offset + i);
+            if (c == 0)
+                return name;
+            if (c < 0x20 || c >= 0x7F)
+                return {};
+            name += char(c);
+        }
+        return {};
+    }
+
+    std::string replaceAll(std::string text, const std::string &from, const std::string &to)
+    {
+        for (size_t at = 0; !from.empty() && (at = text.find(from, at)) != std::string::npos; at += to.size())
+            text.replace(at, from.size(), to);
+        return text;
+    }
+
+    // The message as the game's data has it, with #0 / #1 where the player's names are now; the guest address of line
+    // lineOfP of its translation with the names in, or 0. Called with g_lock held.
+    uint32_t translateWithNames(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, const std::vector<std::string> &lines, int lineOfP)
+    {
+        const std::string character = playerName(rdram, ctx, runtime, 0), user = playerName(rdram, ctx, runtime, 0x18);
+        for (const bool withUser : {false, true})
+        {
+            const std::string &name = withUser ? user : character;
+            const std::string code = withUser ? "#1" : "#0";
+            if (name.size() < 2)
+                continue;
+            std::vector<std::string> source;
+            bool found = false;
+            std::vector<uint8_t> bytes;
+            for (const std::string &l : lines)
+            {
+                source.push_back(replaceAll(l, name, code));
+                found = found || source.back() != l;
+                if (!bytes.empty() || source.size() > 1)
+                    bytes.push_back(0);
+                bytes.insert(bytes.end(), source.back().begin(), source.back().end());
+            }
+            if (!found)
+                continue;
+            const uint64_t nameHash = fnv(reinterpret_cast<const uint8_t *>(name.data()), name.size());
+            const uint64_t h = fnv(bytes.data(), bytes.size());
+            if (const auto m = g_table->messages.find(h); m != g_table->messages.end() && m->second.size() == lines.size())
+            {
+                std::vector<std::string> named;
+                uint32_t off = 0;
+                for (size_t i = 0; i < m->second.size(); i++)
+                {
+                    named.push_back(replaceAll(m->second[i], code, name));
+                    if (int(i) < lineOfP)
+                        off += uint32_t(named.back().size()) + 1;
+                }
+                const uint32_t at = place(h ^ (nameHash * 3u), named);
+                return at ? at + off : 0;
+            }
+            const std::string &mine = source[size_t(lineOfP)];
+            const uint64_t lh = fnv(reinterpret_cast<const uint8_t *>(mine.data()), mine.size());
+            if (const auto l = g_table->lines.find(lh); l != g_table->lines.end() && mine != lines[size_t(lineOfP)])
+                return place(lh ^ (nameHash * 5u), {replaceAll(l->second, code, name)});
+        }
+        return 0;
+    }
+
+    // A row the game puts together from 16-letter cells ("Level           EXP             Money           Class
+    // Blademaster     "): each cell on its own. 0 when none is known. Called with g_lock held.
+    uint32_t translateCells(const std::string &line)
+    {
+        if (line.size() < 32 || (line.size() & 15) != 0)
+            return 0;
+        std::string out;
+        for (size_t i = 0; i < line.size(); i += 16)
+        {
+            std::string cell = line.substr(i, 16);
+            const size_t length = cell.find_last_not_of(' ') + 1;
+            if (length > 1)
+            {
+                const auto l = g_table->lines.find(fnv(reinterpret_cast<const uint8_t *>(cell.data()), length));
+                if (l != g_table->lines.end() && l->second.size() <= 16)
+                    cell = l->second + std::string(16 - l->second.size(), ' ');
+            }
+            out += cell;
+        }
+        if (out == line)
+            return 0;
+        return place(fnv(reinterpret_cast<const uint8_t *>(line.data()), line.size()) ^ 0xC3115ull, {out});
+    }
+
     // The address the helper should read instead of `p` (or `p` when there is no translation).
     uint32_t translate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t p)
     {
@@ -336,15 +498,49 @@ namespace dothack_subs
             return p;
         const uint32_t phys = p & 0x01FFFFFFu;
         if (p < 0x70000000u && phys >= kArenaBase && phys < kArenaEnd)
-            return p; // already a copy
+        {
+            // Already a copy: on screen, so its place is not given to another text.
+            std::lock_guard<std::mutex> hold(g_lock);
+            if (auto c = g_copies.upper_bound(phys | kArenaBase); c != g_copies.begin())
+                std::prev(c)->second.used = std::chrono::steady_clock::now();
+            return p;
+        }
         if (!textByte(peek(rdram, ctx, runtime, p)))
             return p;
         // The message around p: back over whole lines to the zero pair before it, forward to the zero pair after.
         uint32_t start = p;
         if (p > 2 && peek(rdram, ctx, runtime, p - 1) != 0)
         {
-            // p points into the middle of a line (a caller drawing part of it): the line alone is not known.
-            return p;
+            // p points into the middle of a line. A table of 16-letter cells in one line ("Physical:       Magical:
+            // Attack ...", drawn one cell at a time) is known by its whole line; any other piece is not.
+            uint32_t q = p;
+            int n = 0;
+            while (q > 0 && n < 512 && textByte(peek(rdram, ctx, runtime, q - 1)))
+            {
+                q--;
+                n++;
+            }
+            if (n >= 512 || (n & 15) != 0 || q == 0 || peek(rdram, ctx, runtime, q - 1) != 0)
+            {
+                if (!g_dumpPath.empty())
+                {
+                    std::string rest;
+                    for (uint32_t a = p; rest.size() < 80 && textByte(peek(rdram, ctx, runtime, a)); a++)
+                        rest += char(peek(rdram, ctx, runtime, a));
+                    std::lock_guard<std::mutex> hold(g_lock);
+                    dump(fnv(reinterpret_cast<const uint8_t *>(rest.data()), rest.size()), {"(" + std::to_string(n) + " letters in) " + rest});
+                }
+                return p;
+            }
+            const uint32_t line = translate(rdram, ctx, runtime, q);
+            if (line == q)
+                return p;
+            uint32_t length = 0, copyLength = 0;
+            while (length < 512 && peek(rdram, ctx, runtime, q + length))
+                length++;
+            while (copyLength < 512 && peek(rdram, ctx, runtime, line + copyLength))
+                copyLength++;
+            return length == copyLength ? line + uint32_t(n) : p;
         }
         for (int guard = 0; guard < 2048 && start > 2; guard++)
         {
@@ -418,6 +614,18 @@ namespace dothack_subs
             const uint32_t at = place(key, {mine.substr(0, skip) + l->second});
             return at ? at : p;
         }
+        if (const uint32_t at = translateWithNames(rdram, ctx, runtime, lines, lineOfP))
+            return at;
+        if (const uint32_t at = translateCells(mine))
+            return at;
+        // The play time in the list of saves, put together by the game's own sprintf: "Time   0:14:04".
+        constexpr const char *kTime = "Time   ", *kTimePt = "Tempo  ";
+        if (g_language == "pt-BR" && mine.size() > 11 && mine.compare(0, 7, kTime) == 0 && mine.find(':') != std::string::npos)
+        {
+            const uint64_t key = fnv(reinterpret_cast<const uint8_t *>(mine.data()), mine.size()) ^ 0x71E3ull;
+            if (const uint32_t at = place(key, {kTimePt + mine.substr(7)}))
+                return at;
+        }
         dump(h, lines);
         return p;
     }
@@ -444,6 +652,30 @@ int dothackSubtitleCodepoint(int index)
     if (index >= 0 && index < 0x60 && dothack_subs::g_codepoint[index])
         return dothack_subs::g_codepoint[index];
     return 0x20 + index;
+}
+
+// The player's character and user names, for the HD text: signs in them are signs, not accents.
+std::string dothackPlayerName(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, bool user)
+{
+    return dothack_subs::g_table ? dothack_subs::playerName(rdram, ctx, runtime, user ? 0x18u : 0u) : std::string();
+}
+
+namespace dothack_subs
+{
+    PS2Runtime::RecompiledFunction g_origModify = nullptr;
+}
+// gcmn.prg's ccAI::ChatMessageModify(this, template, #1, #a, #b): fills in the party's speech.
+void dothackSubtitlesOverlay(PS2Runtime &runtime)
+{
+    using namespace dothack_subs;
+    constexpr uint32_t kModify = 0x00586190u;
+    if (!g_table)
+        return;
+    const PS2Runtime::RecompiledFunction now = runtime.lookupFunction(kModify);
+    if (!now || now == &hook<&g_origModify, kModify, 5>)
+        return;
+    g_origModify = now;
+    runtime.replaceFunction(kModify, &hook<&g_origModify, kModify, 5>);
 }
 
 uint32_t dothackSubtitleTranslate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t p)
