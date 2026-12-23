@@ -1553,6 +1553,15 @@ namespace ps2x::pgs
         return true;
     }
 
+    bool queuedPictures() { return ps2x::pcsx2gs::wanted(); }
+
+    bool frameWaiting()
+    {
+        State &s = state();
+        std::lock_guard<std::mutex> lock(s.frameMutex);
+        return s.frameFresh;
+    }
+
     double takenFrameAgeMs()
     {
         const uint64_t born = g_takenBorn.load(std::memory_order_relaxed);

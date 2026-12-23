@@ -42,6 +42,10 @@ namespace ps2x::pgs
     // The newest scanout copied back, RGBA8; false when none arrived since the last call. In
     // field mode (SMODE2 INT and FFMD) it is the field as drawn, for the caller to weave.
     bool takeFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height, bool &field);
+    // A finished picture is waiting for takeFrame (paraLLEl-GS only; the PCSX2 renderer has a queue of its own).
+    bool frameWaiting();
+    // The PCSX2 renderer was chosen: its pictures come through that queue.
+    bool queuedPictures();
     // Waits up to `ms` for a new picture (so the window thread neither spins nor redraws the same one).
     void waitFrame(double ms);
     // How long ago the VSync of the picture taken last came (0 = unknown).
@@ -74,6 +78,8 @@ namespace ps2x::pgs
     inline void gifTransfer(uint32_t, const uint8_t *, uint32_t) {}
     inline void vsync() {}
     inline bool takeFrame(std::vector<uint8_t> &, uint32_t &, uint32_t &, bool &) { return false; }
+    inline bool frameWaiting() { return false; }
+    inline bool queuedPictures() { return true; }
     inline void waitFrame(double) {}
     inline double takenFrameAgeMs() { return 0.0; }
     inline void frameStats(uint64_t &produced, uint64_t &dropped, uint64_t &waiting) { produced = dropped = waiting = 0; }

@@ -46,6 +46,10 @@ def raw(line: str) -> bytes:
 SYMBOL = re.compile(r'\\x8[1-4](?:\\x[0-9A-Fa-f]{2}|.)')
 
 
+# Shift-JIS single quotes, used as an apostrophe (\x81eTis): Portuguese may drop them.
+QUOTE = re.compile(r'\\x81[ef]')
+
+
 def glyphs(line: str) -> int:
     """Letters the game shows for a line (colour codes are not drawn; a symbol is one letter)."""
     t = re.sub(r'#[A-Z0-9]', '', line)
@@ -59,8 +63,9 @@ def check(mid, en, pt, problems):
         problems.append('%s: %d lines, the English has %d' % (mid, len(pt), len(en)))
         return False
     ok = True
-    if sorted(CODE.findall(''.join(en))) != sorted(CODE.findall(''.join(pt))):
-        problems.append('%s: colour/symbol codes differ: %s -> %s' % (mid, CODE.findall(''.join(en)), CODE.findall(''.join(pt))))
+    codes_en, codes_pt = (sorted(CODE.findall(QUOTE.sub('', ''.join(t)))) for t in (en, pt))
+    if codes_en != codes_pt:
+        problems.append('%s: colour/symbol codes differ: %s -> %s' % (mid, codes_en, codes_pt))
         ok = False
     widest = max(glyphs(e) for e in en)
     for e, p in zip(en, pt):
@@ -168,6 +173,16 @@ def main(work, language, out_path, report=False):
             continue
         if not check(mid, en, pt, problems):
             continue
+        if len(en) == 1:
+            # A piece the game joins to a name or a number ("Discard " + "2 Health Drink"): its spaces at the ends stay.
+            e, p = en[0], pt[0]
+            if len(e) >= 16 and len(e) % 16 == 0:
+                p = p.ljust(len(e)) if e.endswith(' ') else p
+            elif e.endswith(' ') and not p.endswith(' '):
+                p += ' '
+            if e.startswith(' ') and not p.startswith(' '):
+                p = ' ' + p
+            pt = [p]
         entries.append('B%s\t%s' % (mid, '\t'.join(pt)))
         for e, p in zip(en, pt):
             line_map.setdefault(e, set()).add(p)
@@ -186,6 +201,10 @@ def main(work, language, out_path, report=False):
     for a, bs in cells.items():
         if len(bs) == 1 and a not in line_map:
             line_map[a] = bs
+    # Whole glossary lines too: some lines are not among the extracted messages (a line the game ends with a name, one word
+    # of a row).
+    for e, p in lines_gl.items():
+        line_map.setdefault(e, {p})
     for e, ps in line_map.items():
         if len(ps) == 1 and len(e) > 1 and next(iter(ps)) != e:
             entries.append('L%016x\t%s' % (fnv(raw(e)), next(iter(ps))))

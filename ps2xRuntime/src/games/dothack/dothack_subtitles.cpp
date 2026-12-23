@@ -36,6 +36,7 @@
 #include "runtime/ee_scheduler.h"
 #include <ps2_recompiled_functions.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -471,10 +472,17 @@ namespace dothack_subs
     // Blademaster     "): each cell on its own. 0 when none is known. Called with g_lock held.
     uint32_t translateCells(const std::string &line)
     {
-        if (line.size() < 32 || (line.size() & 15) != 0)
+        // The trade window's row starts with four button signs and 8 spaces, then "Approve" and the names in cells.
+        constexpr const char *kTradeHead = "%9%A%9%A%9%A%9%A        ";
+        const size_t first = line.compare(0, 24, kTradeHead) == 0 ? 24 : 0;
+        // The field's row ends with this notice, in place of a cell; the game draws its 18 letters.
+        constexpr const char *kMail = "You have new mail.", *kMailPt = "Voc< tem e-mail!  ";
+        const size_t mail = line.size() >= 50 && line.compare(line.size() - 18, 18, kMail) == 0 ? 18 : 0;
+        const size_t end = line.size() - mail;
+        if (line.size() < 32 || ((end - first) & 15) != 0)
             return 0;
-        std::string out;
-        for (size_t i = 0; i < line.size(); i += 16)
+        std::string out = line.substr(0, first);
+        for (size_t i = first; i < end; i += 16)
         {
             std::string cell = line.substr(i, 16);
             const size_t length = cell.find_last_not_of(' ') + 1;
@@ -486,6 +494,8 @@ namespace dothack_subs
             }
             out += cell;
         }
+        if (mail)
+            out += g_language == "pt-BR" ? kMailPt : kMail;
         if (out == line)
             return 0;
         return place(fnv(reinterpret_cast<const uint8_t *>(line.data()), line.size()) ^ 0xC3115ull, {out});
@@ -520,27 +530,50 @@ namespace dothack_subs
                 q--;
                 n++;
             }
-            if (n >= 512 || (n & 15) != 0 || q == 0 || peek(rdram, ctx, runtime, q - 1) != 0)
+            if (n > 0 && n < 512 && q > 0 && peek(rdram, ctx, runtime, q - 1) == 0)
             {
-                if (!g_dumpPath.empty())
+                char head[24];
+                for (int i = 0; i < 24; i++)
+                    head[i] = char(peek(rdram, ctx, runtime, q + uint32_t(i)));
+                const int shift = std::memcmp(head, "%9%A%9%A%9%A%9%A        ", 24) == 0 ? 8 : 0; // the trade window's row
+                if (((n - shift) & 15) == 0)
                 {
-                    std::string rest;
-                    for (uint32_t a = p; rest.size() < 80 && textByte(peek(rdram, ctx, runtime, a)); a++)
-                        rest += char(peek(rdram, ctx, runtime, a));
-                    std::lock_guard<std::mutex> hold(g_lock);
-                    dump(fnv(reinterpret_cast<const uint8_t *>(rest.data()), rest.size()), {"(" + std::to_string(n) + " letters in) " + rest});
+                    const uint32_t line = translate(rdram, ctx, runtime, q);
+                    if (line != q)
+                    {
+                        uint32_t length = 0, copyLength = 0;
+                        while (length < 512 && peek(rdram, ctx, runtime, q + length))
+                            length++;
+                        while (copyLength < 512 && peek(rdram, ctx, runtime, line + copyLength))
+                            copyLength++;
+                        if (length == copyLength)
+                            return line + uint32_t(n);
+                    }
                 }
-                return p;
             }
-            const uint32_t line = translate(rdram, ctx, runtime, q);
-            if (line == q)
-                return p;
-            uint32_t length = 0, copyLength = 0;
-            while (length < 512 && peek(rdram, ctx, runtime, q + length))
-                length++;
-            while (copyLength < 512 && peek(rdram, ctx, runtime, line + copyLength))
-                copyLength++;
-            return length == copyLength ? line + uint32_t(n) : p;
+            // What is before p is something else (a structure's bytes that look like letters): the text starts at p.
+            // Only a whole known text is taken here, never one that merely ends like another.
+            std::string rest;
+            for (uint32_t a = p; rest.size() < 512 && textByte(peek(rdram, ctx, runtime, a)); a++)
+                rest += char(peek(rdram, ctx, runtime, a));
+            const uint64_t rh = fnv(reinterpret_cast<const uint8_t *>(rest.data()), rest.size());
+            std::lock_guard<std::mutex> hold(g_lock);
+            if (rest.size() >= 6)
+            {
+                if (const auto l = g_table->lines.find(rh); l != g_table->lines.end())
+                {
+                    const uint32_t at = place(rh ^ 0x9E3779B97F4A7C15ull, {l->second});
+                    return at ? at : p;
+                }
+                if (const auto m = g_table->messages.find(rh); m != g_table->messages.end() && m->second.size() == 1)
+                {
+                    const uint32_t at = place(rh, m->second);
+                    return at ? at : p;
+                }
+            }
+            if (!g_dumpPath.empty())
+                dump(rh, {"(" + std::to_string(n) + " letters in) " + rest.substr(0, 80)});
+            return p;
         }
         for (int guard = 0; guard < 2048 && start > 2; guard++)
         {
@@ -580,7 +613,15 @@ namespace dothack_subs
                 continue;
             }
             if (!textByte(c))
-                return p;
+            {
+                // Something else follows p's line in memory (a buffer the game wrote one line into): the message ends
+                // before it. Giving up here left the line in English, or drew a translated page with the English widths.
+                if (lineOfP < 0 || lineOfP == int(lines.size()) - 1)
+                    return p;
+                bytes.resize(bytes.size() - lines.back().size() - 1);
+                lines.pop_back();
+                break;
+            }
             bytes.push_back(c);
             lines.back().push_back(char(c));
         }
@@ -598,6 +639,35 @@ namespace dothack_subs
             for (int i = 0; i < lineOfP; i++)
                 off += uint32_t(m->second[size_t(i)].size()) + 1;
             return at + off;
+        }
+        // The same without the lines around it that are left over from a longer text in the same buffer: the largest run of
+        // lines with p's in it that is a message.
+        if (lines.size() > 1)
+        {
+            std::vector<size_t> starts;
+            size_t at = 0;
+            for (const std::string &l : lines)
+            {
+                starts.push_back(at);
+                at += l.size() + 1;
+            }
+            const int count = int(lines.size()), low = std::max(0, lineOfP - 7), high = std::min(count, lineOfP + 8);
+            for (int size = std::min(count - 1, high - low); size >= 1; size--)
+                for (int j = std::max(low, lineOfP - size + 1); j <= lineOfP && j + size <= high; j++)
+                {
+                    const size_t from = starts[size_t(j)], to = starts[size_t(j + size - 1)] + lines[size_t(j + size - 1)].size();
+                    const uint64_t rh = fnv(bytes.data() + from, to - from);
+                    const auto part = g_table->messages.find(rh);
+                    if (part == g_table->messages.end() || int(part->second.size()) != size)
+                        continue;
+                    const uint32_t copy = place(rh, part->second);
+                    if (!copy)
+                        return p;
+                    uint32_t off = 0;
+                    for (int i = j; i < lineOfP; i++)
+                        off += uint32_t(part->second[size_t(i - j)].size()) + 1;
+                    return copy + off;
+                }
         }
         // The line alone (text the game copied or put together somewhere else), also without the colour code the game
         // puts in front of a selected item ("#GData01").

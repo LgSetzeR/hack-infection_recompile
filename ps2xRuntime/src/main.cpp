@@ -27,6 +27,7 @@ namespace ps2x
 #if defined(_WIN32)
 extern "C" __declspec(dllimport) int __stdcall TerminateProcess(void *process, unsigned int code);
 extern "C" __declspec(dllimport) void *__stdcall GetCurrentProcess(void);
+extern "C" __declspec(dllimport) int __stdcall MessageBoxW(void *window, const wchar_t *text, const wchar_t *title, unsigned int type);
 #endif
 
 #if defined(__ANDROID__)
@@ -40,6 +41,59 @@ extern "C" struct android_app *GetAndroidApp(void); // raylib (rcore_android.c)
 #include <cstdio>
 #include <cstring>
 #endif
+
+namespace
+{
+    // Files can be made in this folder (or it can be made): nothing is left behind.
+    bool saveFolderWorks(const std::filesystem::path &folder)
+    {
+        std::error_code ec;
+        std::filesystem::path place = folder;
+        while (!std::filesystem::is_directory(place, ec))
+        {
+            // The nearest folder above that exists: the rest is made later.
+            if (!place.has_parent_path() || place.parent_path() == place)
+                return false;
+            place = place.parent_path();
+        }
+        const std::filesystem::path probe = place / "dothack_save_test.tmp";
+        bool ok = false;
+        {
+            std::ofstream out(probe, std::ios::binary | std::ios::trunc);
+            out << "test";
+            out.flush();
+            ok = out.good();
+        }
+        std::filesystem::remove(probe, ec);
+        return ok;
+    }
+
+    void warnSaveFolder(const std::filesystem::path &chosen, const std::filesystem::path &used)
+    {
+#if defined(_WIN32)
+        if (std::getenv("PS2X_NO_DIALOGS"))
+            return;
+        const bool english = ps2x::settings::get("interface", "language") == "en";
+        std::wstring text;
+        if (used.empty())
+            text = (english ? L"The game cannot write to the saves folder, so nothing you save will be kept:\n\n"
+                            : L"O jogo não consegue gravar na pasta dos saves, então nada do que você salvar será guardado:\n\n") +
+                   chosen.wstring() +
+                   (english ? L"\n\nChoose another folder in the launcher (Saves)." : L"\n\nEscolha outra pasta no launcher (Saves).");
+        else
+            text = (english ? L"The saves folder was not found or cannot be written to:\n\n"
+                            : L"A pasta dos saves não foi encontrada ou não aceita gravação:\n\n") +
+                   chosen.wstring() +
+                   (english ? L"\n\nThis time the game uses this one:\n\n" : L"\n\nDesta vez o jogo usa esta:\n\n") + used.wstring() +
+                   (english ? L"\n\nIf your saves are on a USB or external drive, close the game, connect it and open the game again."
+                            : L"\n\nSe os seus saves estão num pendrive ou disco externo, feche o jogo, conecte-o e abra o jogo de novo.");
+        MessageBoxW(nullptr, text.c_str(), L".hack//INFECTION", 0x30u | 0x10000u | 0x40000u); // warning, in front
+#else
+        (void)chosen;
+        (void)used;
+#endif
+    }
+}
 
 namespace
 {
@@ -350,6 +404,18 @@ int main(int argc, char *argv[])
             if (folder.is_relative())
                 folder = paths.elfDirectory / folder;
             folder = folder.lexically_normal();
+            // LOCAL PATCH: the chosen folder cannot be used (a USB drive that is not there, a folder without permission): the
+            // game would run and lose every save. It uses saves/ next to the game this time, and says so.
+            if (!saveFolderWorks(folder))
+            {
+                const std::filesystem::path chosen = folder;
+                folder = (paths.elfDirectory / ".." / "saves" / "mc0").lexically_normal();
+                const bool works = folder != chosen && saveFolderWorks(folder);
+                std::cerr << "[saves] cannot write to " << chosen.string() << (works ? "; using " + folder.string() : "") << std::endl;
+                warnSaveFolder(chosen, works ? folder : std::filesystem::path());
+                if (!works)
+                    folder = chosen;
+            }
             // LOCAL PATCH: saves moved out of the game folder (game/mc0, game/mc1) into saves/ next to the launcher. A player
             // who already has saves in the old place gets them copied over once (the old ones stay as they are).
             {
@@ -361,9 +427,11 @@ int main(int argc, char *argv[])
                 {
                     std::filesystem::create_directories(folder.parent_path(), ec);
                     std::filesystem::copy(oldCard0, folder, std::filesystem::copy_options::recursive, ec);
+                    const std::error_code copyError = ec;
                     if (std::filesystem::is_directory(oldCard1, ec) && oldCard1 != newCard1)
                         std::filesystem::copy(oldCard1, newCard1, std::filesystem::copy_options::recursive, ec);
-                    std::cerr << "[saves] copied the saves from " << oldCard0.parent_path().string() << " to " << folder.parent_path().string() << std::endl;
+                    std::cerr << (copyError ? "[saves] could not copy the saves from " : "[saves] copied the saves from ")
+                              << oldCard0.parent_path().string() << " to " << folder.parent_path().string() << std::endl;
                 }
                 std::filesystem::create_directories(folder, ec);
                 std::filesystem::create_directories(newCard1, ec);
@@ -371,8 +439,16 @@ int main(int argc, char *argv[])
             paths.mcRoot = folder;
             PS2Runtime::setIoPaths(paths);
         }
-        ps2x::settings::backupMemoryCards(PS2Runtime::getIoPaths().mcRoot,
-                                          ps2x::settings::getNumber("saves", "backups"));
+        // LOCAL PATCH: a backup that fails (a file another program holds, a folder that went away) never stops the game.
+        try
+        {
+            ps2x::settings::backupMemoryCards(PS2Runtime::getIoPaths().mcRoot,
+                                              ps2x::settings::getNumber("saves", "backups"));
+        }
+        catch (const std::exception &e)
+        {
+            std::cerr << "[saves] backup failed: " << e.what() << std::endl;
+        }
 
         runtime.run();
 

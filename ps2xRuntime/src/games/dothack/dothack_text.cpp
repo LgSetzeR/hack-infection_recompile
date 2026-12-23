@@ -104,9 +104,18 @@ namespace
             if (!slot)
             {
                 slot = std::make_shared<GlyphBitmap>();
-                const float sy = pixelScale(type), sx = sy * xscale, shift = phase / 4.0f;
+                float sy = pixelScale(type);
+                const float sx = sy * xscale, shift = phase / 4.0f;
                 int x0, y0, x1, y1;
                 stbtt_GetCodepointBitmapBoxSubpixel(&info, cp, sx, sy, shift, 0.0f, &x0, &y0, &x1, &y1);
+                // An accented capital is taller than the text row, which cut the accent off: made to fit, with room for
+                // its outline.
+                const float room = (kTypes[type].baseline - 0.4f) * scale;
+                if (cp > 0x7F && float(-y0) > room)
+                {
+                    sy *= room / float(-y0);
+                    stbtt_GetCodepointBitmapBoxSubpixel(&info, cp, sx, sy, shift, 0.0f, &x0, &y0, &x1, &y1);
+                }
                 if (x1 > x0 && y1 > y0)
                 {
                     slot->w = x1 - x0;

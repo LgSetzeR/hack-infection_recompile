@@ -123,11 +123,30 @@ def plausible(l: bytes) -> bool:
     return True
 
 
+def readable(l: bytes) -> bool:
+    """ASCII and symbol codes only, and not a file name: a line that may sit beside a sentence ("me. :-)", "to go!", ">")."""
+    t = l.decode('latin1')
+    return not JUNK.search(t) and not any(ord(c) >= 0x80 for c in re.sub(r'[\x81-\x84].', ' ', t))
+
+
+def sentence(l: bytes) -> bool:
+    """A line that is surely language: two words, or one ending in . ! ?"""
+    t = re.sub(r'#[A-Z0-9]|%[0-9A-Z%#]', '', re.sub(r'[\x81-\x84].', ' ', l.decode('latin1')))
+    words = re.findall(r"[A-Za-z][A-Za-z']*", t)
+    if not words or not re.search('[a-z]', t) or sum(c.isalpha() for c in t) < 0.5 * len(t.replace(' ', '')):
+        return False
+    if any(len(w) <= 4 and re.fullmatch(r'[a-z]+[A-Z][A-Za-z]*|[A-Z]{2}[a-z]', w) for w in words):
+        return False
+    return (len(words) >= 2 and any(len(w) >= 2 for w in words)) or re.search(r'[a-z]{2,}[.!?]+$', t.strip()) is not None \
+        or re.fullmatch(r'[A-Z][a-z]+ing ', t) is not None  # "Buying " + a number and a name
+
+
 def is_text(lines) -> bool:
     """A message a player could see: every line readable, at least one real word."""
     if not all(plausible(l) for l in lines):
-        return False
-    return any(l.strip() and (l.decode('latin1').strip() in SHORT_OK or re.search(r'[A-Za-z]{3}', l.decode('latin1'))) for l in lines)
+        # One short line ("to me.") must not throw away the message around it.
+        return all(readable(l) for l in lines) and any(sentence(l) for l in lines)
+    return any(l.strip() and (l.decode('latin1').strip() in SHORT_OK or re.search(r'[A-Za-z]{3}', l.decode('latin1')) or sentence(l)) for l in lines)
 
 
 def main_section(path):

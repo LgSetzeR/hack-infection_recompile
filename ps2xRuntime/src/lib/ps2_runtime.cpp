@@ -1604,6 +1604,34 @@ struct WindowSplit
 };
 static WindowSplit s_windowSplit;
 
+// LOCAL PATCH (perf, frame pacing): paraLLEl-GS hands each picture over the moment it is drawn, so in scenes where a heavy
+// picture follows a light one the gaps went 12, 21, 12, 21 ms: 60 pictures a second that do not look smooth. An early
+// picture now waits for its beat (16.7 ms after the last one, at most 9 ms); a late one is shown at once and sets the
+// beat. The beat moves 0.15 ms earlier each time, so the wait shrinks to what the scene needs.
+static bool PictureIsDue()
+{
+    using clock = WindowSplit::clock;
+    constexpr double kBeat = 1000.0 / 60.0 - 0.15, kLongestWait = 9.0;
+    static clock::time_point s_due{}, s_seen{};
+    if (!ps2x::pgs::frameWaiting())
+    {
+        s_seen = {};
+        return false;
+    }
+    auto now = clock::now();
+    if (s_seen == clock::time_point{})
+        s_seen = now;
+    const double left = std::min(WindowSplit::ms(now, s_due), kLongestWait - WindowSplit::ms(s_seen, now));
+    if (left > 1.8)
+        return false; // the window loop sleeps 1 ms and asks again
+    const auto until = now + std::chrono::duration_cast<clock::duration>(std::chrono::duration<double, std::milli>(left));
+    while ((now = clock::now()) < until)
+        std::this_thread::yield();
+    s_due = now + std::chrono::duration_cast<clock::duration>(std::chrono::duration<double, std::milli>(kBeat));
+    s_seen = {};
+    return true;
+}
+
 static void UploadVulkanFrame(Texture2D &tex, uint64_t currentTick, uint32_t &outWidth, uint32_t &outHeight)
 {
     static std::vector<uint8_t> s_frame;
@@ -1627,7 +1655,10 @@ static void UploadVulkanFrame(Texture2D &tex, uint64_t currentTick, uint32_t &ou
     // pictures pile up (2+ waiting) one more is taken at once to catch up, so the delay never grows past a frame.
     // PS2X_FRAME_PACING=0 = show each picture as soon as it is ready.
     static const bool s_pace = []() { const char *e = std::getenv("PS2X_FRAME_PACING"); return !(e && e[0] == '0'); }();
-    if (s_pace && s_target == 60u && s_lastNewTick != 0u && currentTick == s_lastNewTick)
+    // With vsync on the screen itself keeps the beat, and the wait could miss a refresh.
+    if (s_pace && s_target == 60u && !ps2x::pgs::queuedPictures() && !IsWindowState(FLAG_VSYNC_HINT))
+        mayTakeNew = PictureIsDue();
+    else if (s_pace && s_target == 60u && s_lastNewTick != 0u && currentTick == s_lastNewTick)
     {
         uint64_t produced = 0u, dropped = 0u, waiting = 0u;
         ps2x::pgs::frameStats(produced, dropped, waiting);

@@ -732,6 +732,9 @@ endif()
 # Work around WinAPI vs raylib symbol clash for CloseWindow on x64
 if(MSVC)
     target_link_options(ps2EntryRunner PRIVATE "/FORCE:MULTIPLE")
+    # LOCAL PATCH: the recompiled functions call each other deeply; 1 MB of stack (the default) is not far from what a
+    # thread uses. Only address space: memory is taken as it is used.
+    target_link_options(ps2EntryRunner PRIVATE "/STACK:16777216")
 endif()
 
 # Vita: Work around for GCC 10's LTO plugin
