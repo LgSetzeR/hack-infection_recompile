@@ -13,11 +13,13 @@ Port nativo para Windows de **.hack//INFECTION (SLUS-20267, NTSC-U)**, feito por
 O mesmo lugar do jogo, no perfil Original (à esquerda) e no remaster (à direita):
 
 ![A ponte de Mac Anu](docs/comparativo/macanu.jpg)
+
 ![Campo aberto](docs/comparativo/campo.jpg)
+
 ![Encontro com Orca](docs/comparativo/orca.jpg)
 
-As 13 comparações com controle deslizante, os vídeos em 1080p a 60 quadros e a lista completa do que mudou estão no ramo
-[gh-pages](https://github.com/LgSetzeR/hack-infection_recompile/tree/gh-pages) (abra o `index.html`).
+**[Ver a comparação completa](https://lgsetzer.github.io/hack-infection_recompile/)**: 13 lugares com controle deslizante, vídeos em
+1080p a 60 quadros e a lista do que mudou.
 
 ## O que tem
 - 60 quadros por segundo com a velocidade original (a lógica do jogo continua em 30 e o movimento é completado), ou os 30
