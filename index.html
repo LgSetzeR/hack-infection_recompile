@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Fotos e vídeo de .hack//INFECTION no modo original e no remaster, no mesmo lugar do jogo.">
+<meta property="og:title" content=".hack//INFECTION, original e remaster">
+<meta property="og:description" content="Fotos e vídeo no mesmo lugar do jogo, no modo original e no remaster.">
+<meta property="og:image" content="https://lgsetzer.github.io/hack-infection_recompile/fotos/05_macanu_lado_a_lado.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<title>Infection: original e remaster</title>
+<style>
+:root{color-scheme:light;--o:#f39a12;--ink:#17110a;--bg:#fffaf1;--dim:#6a5a45;--line:#e6d6bb;--k:#0c0a08}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:16px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Segoe UI",system-ui,Roboto,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Yu Gothic UI","Yu Gothic","Segoe UI",system-ui,sans-serif;font-weight:700;line-height:1.1;margin:0;text-wrap:balance}
+.band{padding:clamp(28px,4vw,60px) max(4vw,16px)}
+.in{max-width:1240px;margin:auto}
+header{background:var(--o);color:var(--ink);padding-bottom:0!important}
+header .in{display:flow-root}
+h1{font-size:clamp(30px,4.6vw,52px);max-width:18ch}
+header p{max-width:62ch;margin:14px 0 0;font-size:17px}
+nav{display:flex;flex-wrap:wrap;gap:8px 22px;margin:18px 0 26px}
+nav a{color:var(--ink);font-weight:600;text-underline-offset:4px;padding:8px 0}
+.stage{background:linear-gradient(var(--o) 0 90px,var(--k) 90px);padding:0 max(4vw,16px) 34px;color:#fff}
+.v{position:relative;aspect-ratio:16/9;background:#000;overflow:hidden;user-select:none;touch-action:pan-y;cursor:ew-resize}
+.v img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none}
+#r{clip-path:inset(0 0 0 var(--x))}
+.v{--x:50%}
+.v i{position:absolute;top:0;bottom:0;left:var(--x);width:3px;margin-left:-1.5px;background:#fff;pointer-events:none}
+.v i::after{content:"";position:absolute;top:50%;left:50%;width:44px;height:44px;margin:-22px;border-radius:50%;background:#fff;box-shadow:0 1px 6px #0008}
+.v i::before{content:"◂ ▸";position:absolute;z-index:1;top:50%;left:50%;transform:translate(-50%,-50%);color:#111;font:15px/1 sans-serif;white-space:nowrap}
+.v b{position:absolute;bottom:12px;background:#000b;padding:5px 11px;font-size:14px;font-weight:600;pointer-events:none}
+.v b:nth-of-type(1){left:12px}.v b:nth-of-type(2){right:12px;background:var(--o);color:#17110a}
+.v input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:ew-resize;margin:0}
+.v:focus-within{outline:3px solid var(--o);outline-offset:3px}
+.cap{display:flex;flex-wrap:wrap;gap:10px 20px;align-items:center;justify-content:space-between;margin:14px 0}
+.cap p{margin:0;max-width:70ch}.cap p strong{display:block;font-size:19px}
+button{font:inherit;cursor:pointer}
+#full{min-height:44px;padding:0 18px;background:none;color:#fff;border:2px solid #fff;font-weight:600}
+.th{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+.th button{padding:0;border:0;background:none;color:#fff;text-align:left;font-size:14px}
+.th img{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;outline:3px solid transparent}
+.th span{display:block;padding:6px 0}
+.th [aria-pressed=true] img{outline-color:var(--o)}
+button:focus-visible,a:focus-visible{outline:3px solid #fff;outline-offset:2px}
+h2{font-size:clamp(26px,3.2vw,38px);margin-bottom:10px}
+h3{font-size:20px;margin:34px 0 6px}
+.lead{max-width:70ch;margin:0 0 8px}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;vertical-align:top;padding:11px 16px 11px 0;border-bottom:1px solid var(--line)}
+thead th{font-size:14px;color:var(--dim);font-weight:600}
+tbody th{width:24%;font-weight:600}
+.c3 td{width:38%}.c3 td:last-child{font-weight:600}
+.dark{background:var(--k);color:#f6ecdc;--line:#3a3025;--dim:#c9b797}
+.dark h2{color:var(--o)}
+.lay{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px;margin-top:22px}
+.lay section{padding:22px;background:#1c1610}
+.lay section:last-child{background:var(--o);color:#17110a}
+.lay h3{margin:0 0 4px;font-size:22px}.lay p{margin:0 0 12px}.lay ul{margin:0;padding-left:18px}.lay li{margin:7px 0}
+.note{max-width:75ch}.note li{margin:8px 0}
+#f{display:block;width:100%;aspect-ratio:16/9;background:#000}#ft{margin:12px 0;font-weight:600;font-size:19px}
+.fl{display:flex;flex-wrap:wrap;gap:8px}.fl button{min-height:44px;padding:0 14px;background:none;color:inherit;border:1px solid #6b5a45}.fl [aria-pressed=true]{background:var(--o);color:#17110a;border-color:var(--o)}
+.v:fullscreen{width:100vw;height:100vh;aspect-ratio:auto}
+@media(max-width:860px){.lay{grid-template-columns:1fr}}
+@media(max-width:640px){
+ thead{display:none}tr{display:block;padding:12px 0;border-bottom:1px solid var(--line)}
+ th,td,tbody th,.c3 td{display:block;width:auto;border:0;padding:2px 0}
+ td[data-l]::before{content:attr(data-l) ": ";color:var(--dim);font-weight:400}
+ .v b{font-size:12px;padding:3px 7px;bottom:6px}}
+</style>
+</head>
+<body>
+<header class="band"><div class="in">
+<h1>.hack//INFECTION, original e remaster</h1>
+<p>As duas imagens de cada par foram tiradas em tela cheia (1920x1080), no mesmo lugar do jogo e, fora a luta, com os mesmos comandos. Arraste a linha branca para comparar.</p>
+<nav><a href="#video">Vídeo</a><a href="#mudou">O que mudou</a><a href="#recompile">Recompilar e remasterizar</a><a href="#limites">Limites</a><a href="https://github.com/LgSetzeR/hack-infection_recompile">Código no GitHub</a></nav>
+</div></header>
+<div class="stage"><div class="in">
+<div class="v" id="v"><img id="o" alt="Imagem no modo original"><img id="r" alt="Imagem no remaster"><i></i><b>Original</b><b>Remaster</b><input id="x" type="range" min="0" max="100" step="0.1" value="50" aria-label="Posição da linha de comparação"></div>
+<div class="cap"><p><strong id="t"></strong><span id="d"></span></p><button id="full">Tela cheia</button></div>
+<div class="th" id="th"></div>
+</div></div>
+
+<div class="band dark" id="video"><div class="in">
+<h2>Em movimento</h2>
+<p class="lead">Cada trecho começa no original, passa a linha branca e termina no remaster. São 13 trechos em 1080p a 60 quadros, tocados em sequência.</p>
+<video id="f" controls playsinline preload="none"></video>
+<p id="ft" aria-live="polite"></p>
+<div class="fl" id="fl"></div>
+</div></div>
+
+<div class="band" id="mudou"><div class="in">
+<h2>O que mudou do original para o remaster</h2>
+<p class="lead">"Original" é o perfil Original do launcher, que mostra o jogo como no PS2. A coluna da direita é a configuração usada nas fotos e no vídeo. Cada item pode ser mudado no launcher.</p>
+<div id="tab"></div>
+</div></div>
+
+<div class="band dark" id="recompile"><div class="in">
+<h2>Só recompilar e o que foi feito aqui</h2>
+<p class="lead">Recompilar traduz o programa do jogo para o PC. O resultado, sozinho, é o mesmo jogo de 2002: mesma imagem, mesmos 30 quadros, mesmo inglês. E ainda precisa de peças que façam o papel do vídeo, do som e do disco do PS2.</p>
+<div class="lay" id="lay"></div>
+<h3>Lado a lado</h3>
+<div id="tab2"></div>
+</div></div>
+
+<div class="band" id="limites"><div class="in note">
+<h2>Limites desta comparação</h2>
+<ul>
+<li>O lado original é este mesmo port no perfil Original, não a gravação de um PS2 ligado numa TV. Ele já inclui as correções de som, de imagem e de fluidez.</li>
+<li>As pessoas que passam na cidade e os inimigos das salas são sorteados pelo jogo, por isso podem ser diferentes nos dois lados. Na luta, o lado remaster foi conduzido em uma gravação separada, na mesma sala.</li>
+<li>O "4x" do menu calcula 16 amostras por pixel e entrega uma imagem de 1280x896, que é ampliada para a tela. O ganho está nas bordas e nos detalhes finos.</li>
+<li>As texturas em alta definição foram ampliadas das originais por modelos de IA. Elas não vão no repositório, porque derivam do jogo.</li>
+<li>Uma foto não mostra a diferença de 30 para 60 quadros. Para isso, veja o <a href="#video">vídeo</a>, de preferência em tela cheia.</li>
+</ul>
+</div></div>
+<script>
+{
+const P=[{"t": "Tela de título", "d": "O título ocupa a tela toda, sem esticar o logo.", "o": "fotos/01_titulo_original.jpg", "r": "fotos/01_titulo_remaster.jpg", "v": "video/01_titulo.mp4"}, {"t": "Abertura", "d": "Mais cenário dos lados e desenho mais limpo no símbolo.", "o": "fotos/02_abertura_original.jpg", "r": "fotos/02_abertura_remaster.jpg", "v": "video/02_abertura.mp4"}, {"t": "E-mails do ALTIMIT", "d": "As letras são a maior diferença: compare o texto da mensagem.", "o": "fotos/03_email_original.jpg", "r": "fotos/03_email_remaster.jpg", "v": "video/03_email.mp4"}, {"t": "Encontro com Orca", "d": "Bordas do portal, piso e armadura mais definidos, com cores mais fortes.", "o": "fotos/04_orca_original.jpg", "r": "fotos/04_orca_remaster.jpg", "v": "video/04_orca.mp4"}, {"t": "Mac Anu, a ponte", "d": "Repare nas tábuas da ponte e nas casas ao fundo.", "o": "fotos/05_macanu_original.jpg", "r": "fotos/05_macanu_remaster.jpg", "v": "video/05_macanu.mp4"}, {"t": "Campo aberto", "d": "A grama continua nítida longe da câmera e BlackRose cabe na imagem.", "o": "fotos/06_campo_original.jpg", "r": "fotos/06_campo_remaster.jpg", "v": "video/06_campo.mp4"}, {"t": "A catedral ao longe", "d": "Contornos da espada e do cabelo sem serrilhado.", "o": "fotos/07_catedral_original.jpg", "r": "fotos/07_catedral_remaster.jpg", "v": "video/07_catedral.mp4"}, {"t": "A caminho da catedral", "d": "As pedras do chão ficam nítidas até a porta.", "o": "fotos/08_caminho_original.jpg", "r": "fotos/08_caminho_remaster.jpg", "v": "video/08_caminho.mp4"}, {"t": "Dentro da catedral", "d": "Roupas, porta e texto da conversa.", "o": "fotos/09_goblin_original.jpg", "r": "fotos/09_goblin_remaster.jpg", "v": "video/09_goblin.mp4"}, {"t": "A estátua", "d": "Correntes finas e detalhes da abóbada.", "o": "fotos/10_estatua_original.jpg", "r": "fotos/10_estatua_remaster.jpg", "v": "video/10_estatua.mp4"}, {"t": "Calabouço", "d": "Os desenhos das paredes aparecem dos dois lados do corredor.", "o": "fotos/11_calabouco_original.jpg", "r": "fotos/11_calabouco_remaster.jpg", "v": "video/11_calabouco.mp4"}, {"t": "Portal", "d": "Um portal se abrindo na sala, segundos antes da luta.", "o": "fotos/12_portal_original.jpg", "r": "fotos/12_portal_remaster.jpg", "v": "video/12_portal.mp4"}, {"t": "Luta", "d": "Combate na mesma sala. Os movimentos da luta são diferentes em cada gravação.", "o": "fotos/13_luta_original.jpg", "r": "fotos/13_luta_remaster.jpg", "v": "video/13_luta.mp4"}];
+const TAB=[
+["Imagem",[
+["Resolução","640x448, 1 amostra por pixel","1280x896, 16 amostras por pixel (opção 4x)"],
+["Formato da tela","4:3, com barras pretas dos lados","16:9 de verdade: aparece mais cenário, nada é esticado. Os filmes continuam em 4:3"],
+["Fluidez","30 quadros por segundo","60, com o jogo na mesma velocidade. Menus que pausam o jogo continuam em 30"],
+["Texturas","As do disco","3.574 refeitas em alta definição: 1.923 de cenário, 954 de personagens, 467 de interface, 219 de céu e 11 de rostos e painéis"],
+["Texturas restantes","Sem tratamento","Filtro HD 4x, que arredonda os contornos, e sempre no nível mais detalhado"],
+["Chão e paredes ao longe","Borrados","Nítidos, com filtro anisotrópico 16x"],
+["Letras","Pixeladas, do jogo","Redesenhadas em alta definição, com contorno e sombra"],
+["Bordas","Serrilhadas","Suavizadas, também com antisserrilhado (FXAA)"],
+["Nitidez","Sem ajuste","25%"]]],
+["Efeitos que não existiam",[
+["Sombras de contato","Não tem","25%, tipo GTAO: escurece cantos e encontros de paredes"],
+["Brilho","Não tem","75%"],
+["Raios de luz","Não tem","75%"],
+["Cores vivas","Não tem","100%"],
+["Profundidade de campo","Não tem","25%, só no fundo distante"],
+["Correção de cor","Não tem","Cinema, 50%"],
+["Painéis e textos","Sem efeito","Protegidos: os efeitos não mancham o mapa, os retratos nem as letras"]]],
+["Outras opções",[
+["Idioma","Inglês","Inglês. O português do Brasil está pronto, com 8.125 mensagens, e pode ser ligado no launcher"],
+["Ritmo da tela","Sem vsync","Sem vsync, com o ritmo das imagens controlado pelo jogo"],
+["Cenas pesadas","Não precisa","Qualidade adaptável ligada: suaviza menos as bordas por um instante para manter os 60"]]]];
+const LAY=[
+["Recompilar","Ferramenta PS2Recomp, de ran-j",["Traduz o código do jogo para C++: o programa principal e 4 módulos","Gera cerca de 157 MB de código, que não é escrito à mão","Não muda imagem, fluidez, idioma nem controles","Só roda com outras peças no lugar do hardware do PS2"]],
+["A base que usamos","Fork de TheRealAfsan, feito para Devil Kings",["Peças que imitam o som, o disco e o vídeo do PS2","Desenho pela placa de vídeo (paraLLEl-GS), com até 4x","Menu F1, câmera no mouse, telas cheias e cópias dos saves","Um 16:9 ainda experimental e um instalador a partir da ISO"]],
+["O que este projeto fez","Específico para .hack//INFECTION",["Fez o jogo sair do boot e funcionar: módulos, filmes, som, menus e personagens","60 quadros sem acelerar o jogo","16:9 correto em campo, cidade, menus e computador","Texturas e letras em alta definição, efeitos e filtro anisotrópico","Tradução, launcher temático e correção dos engasgos"]]];
+const TAB2=[
+["Fazer o jogo abrir","Traduzido, ele não passava da inicialização","Troca de módulos, ordem das tarefas, leitura do disco, memória do som e instruções raras corrigidas"],
+["Fluidez","30 quadros, como no disco","60: a lógica segue em 30 e câmera, personagens e cenas são completados entre um quadro e outro"],
+["Engasgos","Shaders compilados no meio do jogo e janela esperando o desenho","Shaders de cada perfil prontos antes de começar, janela independente e ritmo de 16,7 ms por imagem"],
+["Peso na cidade","13 ms de trabalho por quadro em Mac Anu","7 ms, com as contas da água e da visibilidade feitas direto no PC"],
+["Carregamentos","10,8 s de LOG IN até Mac Anu","7,3 s"],
+["Tela larga","Imagem esticada ou menus fora do lugar","Câmera mais aberta, e cada menu, mapa e janela no lugar certo"],
+["Visual","O de 2002","Texturas, letras, seis efeitos e quatro perfis prontos"],
+["Som e filmes","Som fora do tempo e filmes que não tocavam direito","Som no ritmo certo e filmes com áudio sincronizado"],
+["Idioma","Inglês","Inglês ou português do Brasil"],
+["Launcher","Genérico, com as opções técnicas","Visual do ALTIMIT, quatro perfis, fotos que mostram cada opção e instalação a partir da ISO"],
+["Controles","Toques rápidos se perdiam","Toques rápidos sempre contam, e o direcional para os lados não desvia mais"],
+["Saves","Gravados direto por cima, só com cópias das últimas vezes","Arquivo novo só entra quando está completo, cópias por 14 dias e aviso se a pasta falhar"],
+["Se algo der errado","O jogo fecha sem explicar","Mensagem com o motivo e registro das últimas partidas"]];
+const el=(n,t,c)=>{const e=document.createElement(n);if(t!=null)e.textContent=t;if(c)e.className=c;return e};
+const tabela=(rows,h)=>{const t=el('table',null,'c3'),hr=t.createTHead().insertRow();h.forEach(x=>hr.append(el('th',x)));const b=t.createTBody();rows.forEach(r=>{const l=b.insertRow();l.append(el('th',r[0]));[1,2].forEach(i=>{const c=el('td',r[i]);c.dataset.l=h[i];l.append(c)})});return t};
+TAB.forEach(([n,r])=>document.getElementById('tab').append(el('h3',n),tabela(r,['','Original','Remaster'])));
+document.getElementById('tab2').append(tabela(TAB2,['','Antes deste trabalho','Agora']));
+LAY.forEach(([n,p,l])=>{const s=el('section');s.append(el('h3',n),el('p',p));const u=el('ul');l.forEach(x=>u.append(el('li',x)));s.append(u);document.getElementById('lay').append(s)});
+const v=document.getElementById('v'),x=document.getElementById('x'),th=document.getElementById('th');
+x.oninput=()=>v.style.setProperty('--x',x.value+'%');
+const abre=i=>{const p=P[i];if(!p)return;document.getElementById('o').src=p.o;document.getElementById('r').src=p.r;document.getElementById('t').textContent=p.t;document.getElementById('d').textContent=p.d;[...th.children].forEach((b,j)=>b.setAttribute('aria-pressed',j===i))};
+P.forEach((p,i)=>{const b=el('button'),m=el('img');m.src=p.r;m.alt='';m.loading='lazy';b.append(m,el('span',p.t));b.onclick=()=>abre(i);th.append(b)});
+abre(0);
+const f=document.getElementById('f'),fl=document.getElementById('fl');let at=0;
+const toca=(i,p)=>{at=i;f.poster=P[i].r;f.src=P[i].v;document.getElementById('ft').textContent=P[i].t;[...fl.children].forEach((b,j)=>b.setAttribute('aria-pressed',j===i));if(p)f.play().catch(()=>{})};
+P.forEach((p,i)=>{const b=el('button',p.t);b.onclick=()=>toca(i,true);fl.append(b)});if(P.length)toca(0,false);
+f.onended=()=>{if(at+1<P.length)toca(at+1,true)};
+const fu=document.getElementById('full');if(!v.requestFullscreen)fu.hidden=true;fu.onclick=()=>v.requestFullscreen();
+}
+</script>
+</body>
+</html>
